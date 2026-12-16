@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/DiagSpan.Core/DiagSpan.Core.csproj" />
+    <Project Path="src/DiagSpan.Server/DiagSpan.Server.csproj" />
+    <Project Path="src/DiagSpan.Client/DiagSpan.Client.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/DiagSpan.Core.Tests/DiagSpan.Core.Tests.csproj" />
+  </Folder>
+</Solution>

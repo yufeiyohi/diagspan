@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>DiagSpan.Core</RootNamespace>
+    <AssemblyName>DiagSpan.Core</AssemblyName>
+  </PropertyGroup>
+</Project>
