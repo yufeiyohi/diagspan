@@ -44,8 +44,6 @@ public sealed record ServerPreferences
 {
     public string? BindAddress { get; init; }
     public int Port { get; init; } = 8443;
-    public string? CertificateThumbprint { get; init; }
-    public int DefaultPairingCodeTtlMinutes { get; init; } = 10;
     public AppLanguage Language { get; init; } = AppLanguage.System;
     public AppTheme Theme { get; init; } = AppTheme.System;
 }

@@ -4,10 +4,10 @@
         Title="{DynamicResource AppTitle}"
         Background="{DynamicResource AppBackgroundBrush}"
         Foreground="{DynamicResource TextPrimaryBrush}"
-        Width="1120"
-        Height="720"
-        MinWidth="900"
-        MinHeight="600">
+        Width="1160"
+        Height="760"
+        MinWidth="920"
+        MinHeight="620">
     <Window.Resources>
         <Style x:Key="SelectableReadOnlyField" TargetType="TextBox">
             <Setter Property="IsReadOnly" Value="True" />
@@ -28,7 +28,7 @@
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
-        <!-- Top Service Bar -->
+        <!-- Top Service Bar & Server Fingerprint -->
         <Border Grid.Row="0"
                 Background="{DynamicResource CardBackgroundBrush}"
                 BorderBrush="{DynamicResource BorderSubtleBrush}"
@@ -38,6 +38,7 @@
                 Margin="0,0,0,10">
             <Grid>
                 <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
                 </Grid.RowDefinitions>
@@ -85,7 +86,7 @@
                     </StackPanel>
                 </DockPanel>
 
-                <WrapPanel Grid.Row="1" Orientation="Horizontal" VerticalAlignment="Center">
+                <WrapPanel Grid.Row="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,0,8">
                     <StackPanel Orientation="Horizontal" Margin="0,0,12,4" VerticalAlignment="Center">
                         <TextBlock Text="{DynamicResource LabelBindAddress}"
                                    Foreground="{DynamicResource TextSecondaryBrush}"
@@ -93,7 +94,7 @@
                                    Margin="0,0,6,0" />
                         <ComboBox x:Name="BindAddressComboBox"
                                   IsEditable="True"
-                                  Width="145" />
+                                  Width="155" />
                     </StackPanel>
 
                     <StackPanel Orientation="Horizontal" Margin="0,0,12,4" VerticalAlignment="Center">
@@ -107,20 +108,6 @@
                                  Text="8443" />
                     </StackPanel>
 
-                    <StackPanel Orientation="Horizontal" Margin="0,0,12,4" VerticalAlignment="Center">
-                        <TextBlock Text="{DynamicResource LabelCertificate}"
-                                   Foreground="{DynamicResource TextSecondaryBrush}"
-                                   VerticalAlignment="Center"
-                                   Margin="0,0,6,0" />
-                        <ComboBox x:Name="CertificateComboBox"
-                                  Width="320" />
-                        <Button x:Name="RefreshCertsButton"
-                                Content="{DynamicResource ActionRefreshCerts}"
-                                Margin="6,0,0,0"
-                                Padding="10,4"
-                                Click="OnRefreshCertificatesClick" />
-                    </StackPanel>
-
                     <Button x:Name="StartStopButton"
                             Content="{DynamicResource ActionStartService}"
                             Padding="14,5"
@@ -128,72 +115,118 @@
                             FontWeight="SemiBold"
                             Click="OnStartStopClick" />
                 </WrapPanel>
+
+                <DockPanel Grid.Row="2">
+                    <TextBlock Text="{DynamicResource LabelServerFingerprint}"
+                               Foreground="{DynamicResource TextSecondaryBrush}"
+                               VerticalAlignment="Center"
+                               Margin="0,0,8,0" />
+                    <Button DockPanel.Dock="Right"
+                            Content="{DynamicResource ActionCopyFingerprint}"
+                            Padding="10,3"
+                            Margin="8,0,0,0"
+                            Click="OnCopyServerFingerprintClick" />
+                    <TextBox x:Name="ServerFingerprintTextBox"
+                             IsReadOnly="True"
+                             FontFamily="Consolas"
+                             FontSize="12"
+                             Padding="6,3"
+                             Background="{DynamicResource SubtleSurfaceBrush}"
+                             Foreground="{DynamicResource TextPrimaryBrush}"
+                             BorderBrush="{DynamicResource BorderSubtleBrush}" />
+                </DockPanel>
             </Grid>
         </Border>
 
-        <!-- Pairing Code Bar -->
-        <Border Grid.Row="1"
+        <!-- Non-Blocking Pending Approvals Area -->
+        <Border x:Name="PendingApprovalsBorder"
+                Grid.Row="1"
                 Background="{DynamicResource CardBackgroundBrush}"
                 BorderBrush="{DynamicResource BorderSubtleBrush}"
                 BorderThickness="1"
                 CornerRadius="6"
-                Padding="12"
+                Padding="10"
                 Margin="0,0,0,10">
-            <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
-                <TextBlock Text="{DynamicResource SectionPairingCode}"
-                           FontWeight="SemiBold"
-                           VerticalAlignment="Center"
-                           Margin="0,0,12,0" />
+            <StackPanel>
+                <DockPanel Margin="0,0,0,6">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock Text="{DynamicResource SectionPendingApprovals}"
+                                   FontWeight="SemiBold"
+                                   VerticalAlignment="Center" />
+                        <Border x:Name="PendingCountBadge"
+                                Margin="8,0,0,0"
+                                Padding="7,1"
+                                CornerRadius="10"
+                                Background="{DynamicResource StatusNeutralBrush}">
+                            <TextBlock x:Name="PendingCountTextBlock"
+                                       Text="0"
+                                       Foreground="White"
+                                       FontSize="11"
+                                       FontWeight="Bold" />
+                        </Border>
+                    </StackPanel>
+                </DockPanel>
 
-                <TextBlock Text="{DynamicResource LabelTtlMinutes}"
+                <TextBlock x:Name="PendingEmptyTextBlock"
+                           Text="{DynamicResource PendingApprovalsEmpty}"
                            Foreground="{DynamicResource TextSecondaryBrush}"
-                           VerticalAlignment="Center"
-                           Margin="0,0,6,0" />
-                <TextBox x:Name="TtlMinutesTextBox"
-                         Width="48"
-                         Text="10"
-                         VerticalContentAlignment="Center"
-                         Margin="0,0,10,0" />
+                           FontSize="12" />
 
-                <Button x:Name="IssueCodeButton"
-                        Content="{DynamicResource ActionIssueCode}"
-                        Padding="12,4"
-                        Margin="0,0,10,0"
-                        IsEnabled="False"
-                        Click="OnIssueCodeClick" />
-
-                <TextBox x:Name="ActivePairingCodeTextBox"
-                         Width="210"
-                         IsReadOnly="True"
-                         FontFamily="Consolas"
-                         FontSize="14"
-                         FontWeight="SemiBold"
-                         VerticalContentAlignment="Center"
-                         Margin="0,0,10,0" />
-
-                <TextBlock Text="{DynamicResource LabelRemainingTime}"
-                           Foreground="{DynamicResource TextSecondaryBrush}"
-                           VerticalAlignment="Center"
-                           Margin="0,0,6,0" />
-                <TextBlock x:Name="CodeRemainingTextBlock"
-                           Text="--:--"
-                           FontFamily="Consolas"
-                           FontWeight="SemiBold"
-                           VerticalAlignment="Center"
-                           Margin="0,0,12,0" />
-
-                <Button x:Name="RevokeCodeButton"
-                        Content="{DynamicResource ActionRevokeCode}"
-                        Padding="10,4"
-                        IsEnabled="False"
-                        Click="OnRevokeCodeClick" />
-            </WrapPanel>
+                <ScrollViewer MaxHeight="150"
+                              VerticalScrollBarVisibility="Auto"
+                              HorizontalScrollBarVisibility="Disabled">
+                    <ItemsControl x:Name="PendingApprovalsItemsControl">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Border Background="{DynamicResource SubtleSurfaceBrush}"
+                                        BorderBrush="{DynamicResource StatusOfflineBrush}"
+                                        BorderThickness="1"
+                                        CornerRadius="4"
+                                        Padding="8,6"
+                                        Margin="0,0,0,4">
+                                    <DockPanel>
+                                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                            <TextBlock Text="{Binding RemainingText}"
+                                                       FontFamily="Consolas"
+                                                       Foreground="{DynamicResource StatusOfflineBrush}"
+                                                       FontWeight="SemiBold"
+                                                       VerticalAlignment="Center"
+                                                       Margin="0,0,10,0" />
+                                            <Button Content="{DynamicResource ActionApprove}"
+                                                    Tag="{Binding RequestId}"
+                                                    Padding="10,3"
+                                                    Margin="0,0,6,0"
+                                                    FontWeight="SemiBold"
+                                                    Click="OnApprovePendingClick" />
+                                            <Button Content="{DynamicResource ActionReject}"
+                                                    Tag="{Binding RequestId}"
+                                                    Padding="10,3"
+                                                    Click="OnRejectPendingClick" />
+                                        </StackPanel>
+                                        <StackPanel VerticalAlignment="Center">
+                                            <TextBlock Text="{Binding Headline}"
+                                                       FontWeight="SemiBold"
+                                                       Foreground="{DynamicResource TextPrimaryBrush}" />
+                                            <TextBlock Text="{Binding FingerprintDisplay}"
+                                                       FontFamily="Consolas"
+                                                       FontSize="11"
+                                                       Foreground="{DynamicResource TextSecondaryBrush}"
+                                                       TextTrimming="CharacterEllipsis"
+                                                       ToolTip="{Binding FingerprintDisplay}" />
+                                        </StackPanel>
+                                    </DockPanel>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </ScrollViewer>
+            </StackPanel>
         </Border>
 
-        <!-- Main Split: Left Device List / Right Overview -->
+        <!-- Main Split: Left Persistent Trusted Devices / Right Details & Overview -->
         <Grid Grid.Row="2">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="330" MinWidth="260" />
+                <ColumnDefinition Width="360" MinWidth="280" />
                 <ColumnDefinition Width="12" />
                 <ColumnDefinition Width="*" />
             </Grid.ColumnDefinitions>
@@ -222,10 +255,19 @@
                                     HorizontalAlignment="Right"
                                     VerticalAlignment="Center">
                             <TextBlock Text="{DynamicResource LabelOnlineCount}"
-                                       Foreground="{DynamicResource TextSecondaryBrush}"
+                                       Foreground="{DynamicResource StatusOnlineBrush}"
                                        Margin="0,0,4,0" />
                             <TextBlock x:Name="OnlineCountTextBlock"
                                        Text="0"
+                                       Foreground="{DynamicResource StatusOnlineBrush}"
+                                       FontWeight="Bold"
+                                       Margin="0,0,10,0" />
+                            <TextBlock Text="{DynamicResource LabelOfflineCount}"
+                                       Foreground="{DynamicResource TextSecondaryBrush}"
+                                       Margin="0,0,4,0" />
+                            <TextBlock x:Name="OfflineCountTextBlock"
+                                       Text="0"
+                                       Foreground="{DynamicResource TextSecondaryBrush}"
                                        FontWeight="Bold" />
                         </StackPanel>
                     </DockPanel>
@@ -241,7 +283,36 @@
                         <ListBox x:Name="DeviceListBox"
                                  BorderThickness="0"
                                  Background="Transparent"
-                                 SelectionChanged="OnDeviceSelectionChanged">
+                                 HorizontalContentAlignment="Stretch"
+                                 SelectionChanged="OnDeviceSelectionChanged"
+                                 PreviewMouseRightButtonDown="OnDeviceListPreviewRightMouseDown"
+                                 MouseDoubleClick="OnDeviceListDoubleClick"
+                                 KeyDown="OnDeviceListKeyDown">
+                            <ListBox.GroupStyle>
+                                <GroupStyle>
+                                    <GroupStyle.HeaderTemplate>
+                                        <DataTemplate>
+                                            <TextBlock Text="{Binding Name}"
+                                                       FontSize="11"
+                                                       FontWeight="SemiBold"
+                                                       Foreground="{DynamicResource TextSecondaryBrush}"
+                                                       Margin="2,6,2,4" />
+                                        </DataTemplate>
+                                    </GroupStyle.HeaderTemplate>
+                                </GroupStyle>
+                            </ListBox.GroupStyle>
+                            <ListBox.ContextMenu>
+                                <ContextMenu Opened="OnDeviceContextMenuOpened">
+                                    <MenuItem x:Name="MenuRenameItem" Header="{DynamicResource MenuEditFriendlyName}" Click="OnEditFriendlyNameClick" />
+                                    <MenuItem x:Name="MenuCopyRealNameItem" Header="{DynamicResource MenuCopyRealName}" Click="OnCopyRealNameClick" />
+                                    <MenuItem x:Name="MenuCopyIpItem" Header="{DynamicResource MenuCopyIp}" Click="OnCopyIpClick" />
+                                    <Separator />
+                                    <MenuItem x:Name="MenuRefreshItem" Header="{DynamicResource ActionRefreshOverview}" Click="OnRefreshOverviewClick" />
+                                    <MenuItem x:Name="MenuDisconnectItem" Header="{DynamicResource ActionDisconnectSession}" Click="OnDisconnectSessionClick" />
+                                    <Separator />
+                                    <MenuItem x:Name="MenuDeleteRevokeItem" Header="{DynamicResource ActionDeleteRevoke}" Click="OnDeleteRevokeDeviceClick" />
+                                </ContextMenu>
+                            </ListBox.ContextMenu>
                             <ListBox.ItemTemplate>
                                 <DataTemplate>
                                     <Border Padding="8,6"
@@ -256,7 +327,7 @@
                                                 <RowDefinition Height="Auto" />
                                             </Grid.RowDefinitions>
                                             <DockPanel Grid.Row="0">
-                                                <TextBlock Text="{Binding ComputerName}"
+                                                <TextBlock Text="{Binding DisplayName}"
                                                            FontWeight="SemiBold"
                                                            Foreground="{DynamicResource TextPrimaryBrush}" />
                                                 <TextBlock DockPanel.Dock="Right"
@@ -312,19 +383,28 @@
                                            FontSize="15"
                                            FontWeight="SemiBold"
                                            VerticalAlignment="Center" />
-                                <StackPanel DockPanel.Dock="Right"
-                                            Orientation="Horizontal"
-                                            HorizontalAlignment="Right">
+                                <WrapPanel DockPanel.Dock="Right"
+                                           HorizontalAlignment="Right">
+                                    <Button x:Name="EditFriendlyNameButton"
+                                            Content="{DynamicResource ActionEditFriendlyName}"
+                                            Padding="10,4"
+                                            Margin="0,0,6,0"
+                                            Click="OnEditFriendlyNameClick" />
                                     <Button x:Name="RefreshOverviewButton"
                                             Content="{DynamicResource ActionRefreshOverview}"
-                                            Padding="12,4"
-                                            Margin="0,0,8,0"
+                                            Padding="10,4"
+                                            Margin="0,0,6,0"
                                             Click="OnRefreshOverviewClick" />
-                                    <Button x:Name="EndSessionButton"
-                                            Content="{DynamicResource ActionEndSession}"
-                                            Padding="12,4"
-                                            Click="OnEndSessionClick" />
-                                </StackPanel>
+                                    <Button x:Name="DisconnectSessionButton"
+                                            Content="{DynamicResource ActionDisconnectSession}"
+                                            Padding="10,4"
+                                            Margin="0,0,6,0"
+                                            Click="OnDisconnectSessionClick" />
+                                    <Button x:Name="DeleteRevokeButton"
+                                            Content="{DynamicResource ActionDeleteRevoke}"
+                                            Padding="10,4"
+                                            Click="OnDeleteRevokeDeviceClick" />
+                                </WrapPanel>
                             </DockPanel>
 
                             <Border x:Name="OfflineNoticeBorder"
@@ -343,7 +423,7 @@
 
                             <Grid Margin="0,0,0,12">
                                 <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="170" />
+                                    <ColumnDefinition Width="190" />
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
                                 <Grid.RowDefinitions>
@@ -360,16 +440,17 @@
                                     <RowDefinition Height="Auto" />
                                     <RowDefinition Height="Auto" />
                                     <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
                                 </Grid.RowDefinitions>
 
-                                <TextBlock Grid.Row="0" Grid.Column="0" Text="{DynamicResource FieldComputerName}" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,4" />
-                                <TextBox x:Name="DetailComputerName" Grid.Row="0" Grid.Column="1" Style="{StaticResource SelectableReadOnlyField}" />
+                                <TextBlock Grid.Row="0" Grid.Column="0" Text="{DynamicResource FieldFriendlyName}" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,4" />
+                                <TextBox x:Name="DetailFriendlyName" Grid.Row="0" Grid.Column="1" Style="{StaticResource SelectableReadOnlyField}" FontWeight="SemiBold" />
 
-                                <TextBlock Grid.Row="1" Grid.Column="0" Text="{DynamicResource FieldDeviceId}" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,4" />
-                                <TextBox x:Name="DetailDeviceId" Grid.Row="1" Grid.Column="1" Style="{StaticResource SelectableReadOnlyField}" FontFamily="Consolas" />
+                                <TextBlock Grid.Row="1" Grid.Column="0" Text="{DynamicResource FieldComputerName}" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,4" />
+                                <TextBox x:Name="DetailComputerName" Grid.Row="1" Grid.Column="1" Style="{StaticResource SelectableReadOnlyField}" />
 
-                                <TextBlock Grid.Row="2" Grid.Column="0" Text="{DynamicResource FieldSessionId}" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,4" />
-                                <TextBox x:Name="DetailSessionId" Grid.Row="2" Grid.Column="1" Style="{StaticResource SelectableReadOnlyField}" FontFamily="Consolas" />
+                                <TextBlock Grid.Row="2" Grid.Column="0" Text="{DynamicResource FieldClientKeyId}" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,4" />
+                                <TextBox x:Name="DetailClientKeyId" Grid.Row="2" Grid.Column="1" Style="{StaticResource SelectableReadOnlyField}" FontFamily="Consolas" FontSize="11" />
 
                                 <TextBlock Grid.Row="3" Grid.Column="0" Text="{DynamicResource FieldRemoteAddress}" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,4" />
                                 <TextBox x:Name="DetailRemoteAddress" Grid.Row="3" Grid.Column="1" Style="{StaticResource SelectableReadOnlyField}" />
@@ -392,28 +473,18 @@
                                 <TextBlock Grid.Row="9" Grid.Column="0" Text="{DynamicResource FieldClientVersion}" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,4" />
                                 <TextBox x:Name="DetailClientVersion" Grid.Row="9" Grid.Column="1" Style="{StaticResource SelectableReadOnlyField}" />
 
-                                <TextBlock Grid.Row="10" Grid.Column="0" Text="{DynamicResource FieldConnectedAt}" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,4" />
-                                <TextBox x:Name="DetailConnectedAt" Grid.Row="10" Grid.Column="1" Style="{StaticResource SelectableReadOnlyField}" />
+                                <TextBlock Grid.Row="10" Grid.Column="0" Text="{DynamicResource FieldFirstApprovedAt}" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,4" />
+                                <TextBox x:Name="DetailFirstApprovedAt" Grid.Row="10" Grid.Column="1" Style="{StaticResource SelectableReadOnlyField}" />
 
-                                <TextBlock Grid.Row="11" Grid.Column="0" Text="{DynamicResource FieldCollectedAt}" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,4" />
-                                <TextBox x:Name="DetailCollectedAt" Grid.Row="11" Grid.Column="1" Style="{StaticResource SelectableReadOnlyField}" />
+                                <TextBlock Grid.Row="11" Grid.Column="0" Text="{DynamicResource FieldLastSeenAt}" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,4" />
+                                <TextBox x:Name="DetailLastSeenAt" Grid.Row="11" Grid.Column="1" Style="{StaticResource SelectableReadOnlyField}" />
 
-                                <TextBlock Grid.Row="12" Grid.Column="0" Text="{DynamicResource FieldReceivedAt}" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,4" />
-                                <TextBox x:Name="DetailReceivedAt" Grid.Row="12" Grid.Column="1" Style="{StaticResource SelectableReadOnlyField}" />
+                                <TextBlock Grid.Row="12" Grid.Column="0" Text="{DynamicResource FieldCollectedAt}" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,4" />
+                                <TextBox x:Name="DetailCollectedAt" Grid.Row="12" Grid.Column="1" Style="{StaticResource SelectableReadOnlyField}" />
+
+                                <TextBlock Grid.Row="13" Grid.Column="0" Text="{DynamicResource FieldReceivedAt}" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,4" />
+                                <TextBox x:Name="DetailReceivedAt" Grid.Row="13" Grid.Column="1" Style="{StaticResource SelectableReadOnlyField}" />
                             </Grid>
-
-                            <TextBlock Text="{DynamicResource FieldLocalNote}"
-                                       Foreground="{DynamicResource TextSecondaryBrush}"
-                                       Margin="0,0,0,4" />
-                            <DockPanel>
-                                <Button DockPanel.Dock="Right"
-                                        Content="{DynamicResource ActionSaveNote}"
-                                        Padding="10,4"
-                                        Margin="8,0,0,0"
-                                        Click="OnSaveNoteClick" />
-                                <TextBox x:Name="DetailLocalNoteTextBox"
-                                         Padding="6,4" />
-                            </DockPanel>
                         </StackPanel>
                     </ScrollViewer>
                 </Grid>

@@ -1,212 +1,145 @@
-using System.Net;
-using System.Net.Security;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using DiagSpan.Core.Security;
+using DiagSpan.Core.Sessions;
+using DiagSpan.Core.Transport;
 
 namespace DiagSpan.Core.Tests.TestSupport;
 
 /// <summary>
-/// Generates in-memory ephemeral test CA and leaf certificates for loopback TLS tests.
+/// Generates in-memory ephemeral self-signed mTLS certificates for isolated loopback tests.
 /// Never writes to disk or modifies OS certificate trust stores.
 /// </summary>
 public sealed class EphemeralTestPki : IDisposable
 {
-    private const string ServerAuthOid = "1.3.6.1.5.5.7.3.1";
-
     private EphemeralTestPki(
-        X509Certificate2 rootCa,
-        X509Certificate2 validLoopbackCert,
-        X509Certificate2 wrongHostCert,
-        X509Certificate2 expiredCert,
-        X509Certificate2 untrustedSelfSignedCert)
+        X509Certificate2 serverCert,
+        X509Certificate2 alternateServerCert,
+        X509Certificate2 expiredServerCert,
+        X509Certificate2 wrongEkuServerCert,
+        X509Certificate2 clientCertA,
+        X509Certificate2 clientCertB,
+        X509Certificate2 expiredClientCert,
+        X509Certificate2 wrongEkuClientCert)
     {
-        RootCa = rootCa;
-        ValidLoopbackCert = validLoopbackCert;
-        WrongHostCert = wrongHostCert;
-        ExpiredCert = expiredCert;
-        UntrustedSelfSignedCert = untrustedSelfSignedCert;
+        ServerCert = serverCert;
+        AlternateServerCert = alternateServerCert;
+        ExpiredServerCert = expiredServerCert;
+        WrongEkuServerCert = wrongEkuServerCert;
+        ClientCertA = clientCertA;
+        ClientCertB = clientCertB;
+        ExpiredClientCert = expiredClientCert;
+        WrongEkuClientCert = wrongEkuClientCert;
     }
 
-    public X509Certificate2 RootCa { get; }
-    public X509Certificate2 ValidLoopbackCert { get; }
-    public X509Certificate2 WrongHostCert { get; }
-    public X509Certificate2 ExpiredCert { get; }
-    public X509Certificate2 UntrustedSelfSignedCert { get; }
+    public X509Certificate2 ServerCert { get; }
+    public X509Certificate2 AlternateServerCert { get; }
+    public X509Certificate2 ExpiredServerCert { get; }
+    public X509Certificate2 WrongEkuServerCert { get; }
+    public X509Certificate2 ClientCertA { get; }
+    public X509Certificate2 ClientCertB { get; }
+    public X509Certificate2 ExpiredClientCert { get; }
+    public X509Certificate2 WrongEkuClientCert { get; }
 
-    public static EphemeralTestPki Create()
+    public string ServerFingerprintHex => SpkiFingerprint.ComputeHex(ServerCert);
+    public string AlternateServerFingerprintHex => SpkiFingerprint.ComputeHex(AlternateServerCert);
+    public string ClientKeyIdA => SpkiFingerprint.ComputeHex(ClientCertA);
+    public string ClientKeyIdB => SpkiFingerprint.ComputeHex(ClientCertB);
+
+    public static EphemeralTestPki Create(TimeProvider? timeProvider = null)
     {
-        var now = DateTimeOffset.UtcNow;
+        var now = (timeProvider ?? TimeProvider.System).GetUtcNow();
 
-        using var caKey = RSA.Create(2048);
-        var caReq = new CertificateRequest(
-            "CN=DiagSpan Ephemeral Test CA",
-            caKey,
-            HashAlgorithmName.SHA256,
-            RSASignaturePadding.Pkcs1);
-        caReq.CertificateExtensions.Add(
-            new X509BasicConstraintsExtension(
-                certificateAuthority: true,
-                hasPathLengthConstraint: true,
-                pathLengthConstraint: 0,
-                critical: true));
-        caReq.CertificateExtensions.Add(
-            new X509KeyUsageExtension(
-                X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign,
-                critical: true));
+        var serverCert = SelfSignedIdentityFactory.CreateEphemeralServerCertificate("DiagSpan Test Server", timeProvider);
+        var alternateServerCert = SelfSignedIdentityFactory.CreateEphemeralServerCertificate("DiagSpan Test Server Alt", timeProvider);
+        var expiredServerCert = SelfSignedIdentityFactory.CreateEphemeralServerCertificate(
+            "DiagSpan Expired Server",
+            timeProvider,
+            notBeforeOverride: now.AddDays(-10),
+            notAfterOverride: now.AddDays(-1));
 
-        using var caWithKey = caReq.CreateSelfSigned(now.AddDays(-7), now.AddDays(30));
-        var rootCa = X509CertificateLoader.LoadCertificate(caWithKey.RawData);
+        // Wrong EKU: ClientAuth cert presented as server
+        var wrongEkuServerCert = SelfSignedIdentityFactory.CreateEphemeralClientCertificate("DiagSpan Wrong EKU Server", timeProvider);
 
-        var validLoopbackCert = CreateLeafSignedByCa(
-            caWithKey,
-            "CN=localhost",
-            dnsNames: ["localhost"],
-            ipAddresses: [IPAddress.Loopback],
-            notBefore: now.AddHours(-1),
-            notAfter: now.AddDays(1));
+        var clientCertA = SelfSignedIdentityFactory.CreateEphemeralClientCertificate("DiagSpan Test Client A", timeProvider);
+        var clientCertB = SelfSignedIdentityFactory.CreateEphemeralClientCertificate("DiagSpan Test Client B", timeProvider);
+        var expiredClientCert = SelfSignedIdentityFactory.CreateEphemeralClientCertificate(
+            "DiagSpan Expired Client",
+            timeProvider,
+            notBeforeOverride: now.AddDays(-10),
+            notAfterOverride: now.AddDays(-1));
 
-        var wrongHostCert = CreateLeafSignedByCa(
-            caWithKey,
-            "CN=wrong-host.invalid",
-            dnsNames: ["wrong-host.invalid"],
-            ipAddresses: [],
-            notBefore: now.AddHours(-1),
-            notAfter: now.AddDays(1));
-
-        var expiredCert = CreateLeafSignedByCa(
-            caWithKey,
-            "CN=localhost",
-            dnsNames: ["localhost"],
-            ipAddresses: [IPAddress.Loopback],
-            notBefore: now.AddDays(-5),
-            notAfter: now.AddDays(-1));
-
-        var untrustedSelfSignedCert = CreateUntrustedSelfSigned(
-            "CN=localhost",
-            dnsNames: ["localhost"],
-            ipAddresses: [IPAddress.Loopback],
-            notBefore: now.AddHours(-1),
-            notAfter: now.AddDays(1));
+        // Wrong EKU: ServerAuth cert presented as client
+        var wrongEkuClientCert = SelfSignedIdentityFactory.CreateEphemeralServerCertificate("DiagSpan Wrong EKU Client", timeProvider);
 
         return new EphemeralTestPki(
-            rootCa,
-            validLoopbackCert,
-            wrongHostCert,
-            expiredCert,
-            untrustedSelfSignedCert);
+            serverCert,
+            alternateServerCert,
+            expiredServerCert,
+            wrongEkuServerCert,
+            clientCertA,
+            clientCertB,
+            expiredClientCert,
+            wrongEkuClientCert);
     }
 
-    public RemoteCertificateValidationCallback CreateStrictValidationCallback(string expectedTargetHost)
+    public static async Task<PendingApprovalSnapshot> WaitForPendingApprovalAsync(
+        DiagSpanTlsServer server,
+        string clientKeyId,
+        TimeSpan timeout)
     {
-        return (_, certificate, _, _) =>
+        var tcs = new TaskCompletionSource<PendingApprovalSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        void Check()
         {
-            if (certificate is null)
+            var match = server.SessionManager.GetPendingApprovals()
+                .FirstOrDefault(p => string.Equals(p.ClientKeyId, clientKeyId, StringComparison.OrdinalIgnoreCase));
+            if (match is not null)
             {
-                return false;
+                tcs.TrySetResult(match);
             }
+        }
 
-            using var serverCert = X509CertificateLoader.LoadCertificate(
-                certificate.Export(X509ContentType.Cert));
+        server.PendingApprovalsChanged += Check;
+        try
+        {
+            Check();
+            return await tcs.Task.WaitAsync(timeout);
+        }
+        finally
+        {
+            server.PendingApprovalsChanged -= Check;
+        }
+    }
 
-            if (!serverCert.MatchesHostname(expectedTargetHost, allowWildcards: false, allowCommonName: false))
-            {
-                return false;
-            }
+    public static async Task<SessionAuthResult> ConnectAndApproveAsync(
+        DiagSpanTlsServer server,
+        DiagSpanTlsClient client,
+        TimeSpan? timeout = null)
+    {
+        var effectiveTimeout = timeout ?? TimeSpan.FromSeconds(10);
+        var pendingTask = WaitForPendingApprovalAsync(server, client.ClientKeyId, effectiveTimeout);
+        var connectTask = client.ConnectAsync();
 
-            var hasServerAuthEku = serverCert.Extensions
-                .OfType<X509EnhancedKeyUsageExtension>()
-                .Any(ext => ext.EnhancedKeyUsages.Cast<Oid>().Any(oid => oid.Value == ServerAuthOid));
+        var pending = await pendingTask;
+        var approved = await server.ApprovePendingRequestAsync(pending.RequestId);
+        if (!approved)
+        {
+            throw new InvalidOperationException("Expected pending approval to succeed.");
+        }
 
-            if (!hasServerAuthEku)
-            {
-                return false;
-            }
-
-            using var chain = new X509Chain();
-            chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
-            chain.ChainPolicy.CustomTrustStore.Add(RootCa);
-            chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
-            chain.ChainPolicy.VerificationTime = DateTime.UtcNow;
-
-            return chain.Build(serverCert);
-        };
+        return await connectTask.WaitAsync(effectiveTimeout);
     }
 
     public void Dispose()
     {
-        RootCa.Dispose();
-        ValidLoopbackCert.Dispose();
-        WrongHostCert.Dispose();
-        ExpiredCert.Dispose();
-        UntrustedSelfSignedCert.Dispose();
-    }
-
-    private static X509Certificate2 CreateLeafSignedByCa(
-        X509Certificate2 issuerWithPrivateKey,
-        string subjectName,
-        IReadOnlyList<string> dnsNames,
-        IReadOnlyList<IPAddress> ipAddresses,
-        DateTimeOffset notBefore,
-        DateTimeOffset notAfter)
-    {
-        using var leafKey = RSA.Create(2048);
-        var req = BuildLeafRequest(subjectName, leafKey, dnsNames, ipAddresses);
-        var serial = RandomNumberGenerator.GetBytes(16);
-        serial[0] &= 0x7F;
-
-        using var signed = req.Create(issuerWithPrivateKey, notBefore, notAfter, serial);
-        using var combined = signed.CopyWithPrivateKey(leafKey);
-        return X509CertificateLoader.LoadPkcs12(combined.Export(X509ContentType.Pfx), password: null);
-    }
-
-    private static X509Certificate2 CreateUntrustedSelfSigned(
-        string subjectName,
-        IReadOnlyList<string> dnsNames,
-        IReadOnlyList<IPAddress> ipAddresses,
-        DateTimeOffset notBefore,
-        DateTimeOffset notAfter)
-    {
-        using var leafKey = RSA.Create(2048);
-        var req = BuildLeafRequest(subjectName, leafKey, dnsNames, ipAddresses);
-        using var selfSigned = req.CreateSelfSigned(notBefore, notAfter);
-        return X509CertificateLoader.LoadPkcs12(selfSigned.Export(X509ContentType.Pfx), password: null);
-    }
-
-    private static CertificateRequest BuildLeafRequest(
-        string subjectName,
-        RSA leafKey,
-        IReadOnlyList<string> dnsNames,
-        IReadOnlyList<IPAddress> ipAddresses)
-    {
-        var req = new CertificateRequest(
-            subjectName,
-            leafKey,
-            HashAlgorithmName.SHA256,
-            RSASignaturePadding.Pkcs1);
-
-        req.CertificateExtensions.Add(
-            new X509BasicConstraintsExtension(false, false, 0, critical: true));
-        req.CertificateExtensions.Add(
-            new X509KeyUsageExtension(
-                X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.KeyEncipherment,
-                critical: true));
-        req.CertificateExtensions.Add(
-            new X509EnhancedKeyUsageExtension(
-                new OidCollection { new Oid(ServerAuthOid) },
-                critical: false));
-
-        var san = new SubjectAlternativeNameBuilder();
-        foreach (var dns in dnsNames)
-        {
-            san.AddDnsName(dns);
-        }
-
-        foreach (var ip in ipAddresses)
-        {
-            san.AddIpAddress(ip);
-        }
-
-        req.CertificateExtensions.Add(san.Build());
-        return req;
+        ServerCert.Dispose();
+        AlternateServerCert.Dispose();
+        ExpiredServerCert.Dispose();
+        WrongEkuServerCert.Dispose();
+        ClientCertA.Dispose();
+        ClientCertB.Dispose();
+        ExpiredClientCert.Dispose();
+        WrongEkuClientCert.Dispose();
     }
 }

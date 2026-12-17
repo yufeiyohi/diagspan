@@ -5,7 +5,7 @@ namespace DiagSpan.Core.Tests;
 
 /// <summary>
 /// A1: Port bounds, manual/last/preset endpoint priority, language/theme preferences,
-/// and strict exclusion of auth codes or resume tokens from persistence.
+/// and strict exclusion of sensitive credentials from persistence.
 /// </summary>
 public sealed class A1_PreferencesAndConfigTests
 {
@@ -85,9 +85,9 @@ public sealed class A1_PreferencesAndConfigTests
     }
 
     [Fact]
-    public void PreferenceSerializer_RoundTripsLanguageThemeAndCloseBehavior_WithoutSensitiveFields()
+    public void PreferenceSerializer_RoundTripsClientAndServerPreferences_WithoutSensitiveFields()
     {
-        var original = new ClientConnectionPreferences
+        var clientPrefs = new ClientConnectionPreferences
         {
             LastHost = "127.0.0.1",
             LastPort = 8443,
@@ -96,13 +96,28 @@ public sealed class A1_PreferencesAndConfigTests
             CloseBehavior = CloseBehavior.MinimizeToTray,
         };
 
-        var json = PreferenceSerializer.SerializeClientPreferences(original);
-        var restored = PreferenceSerializer.DeserializeClientPreferences(json);
+        var clientJson = PreferenceSerializer.SerializeClientPreferences(clientPrefs);
+        var restoredClient = PreferenceSerializer.DeserializeClientPreferences(clientJson);
+        Assert.Equal(clientPrefs, restoredClient);
+        Assert.DoesNotContain("PairingCode", clientJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("ResumeToken", clientJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("PrivateKey", clientJson, StringComparison.OrdinalIgnoreCase);
 
-        Assert.Equal(original, restored);
-        Assert.DoesNotContain("PairingCode", json, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain("ResumeToken", json, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain("AuthCode", json, StringComparison.OrdinalIgnoreCase);
+        var serverPrefs = new ServerPreferences
+        {
+            BindAddress = "127.0.0.1",
+            Port = 8443,
+            Language = AppLanguage.ZhCn,
+            Theme = AppTheme.Light,
+        };
+
+        var serverJson = PreferenceSerializer.SerializeServerPreferences(serverPrefs);
+        var restoredServer = PreferenceSerializer.DeserializeServerPreferences(serverJson);
+        Assert.Equal(serverPrefs, restoredServer);
+        Assert.DoesNotContain("PairingCode", serverJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("CertificateThumbprint", serverJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("ResumeToken", serverJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("PrivateKey", serverJson, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]

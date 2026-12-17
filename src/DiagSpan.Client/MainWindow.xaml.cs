@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Drawing;
 using System.Globalization;
 using System.Reflection;
+using System.Security.Cryptography.X509Certificates;
 using System.Windows;
 using System.Windows.Controls;
 using DiagSpan.Client.Services;
@@ -19,12 +20,14 @@ namespace DiagSpan.Client;
 public partial class MainWindow : Window
 {
     private readonly WindowsSystemOverviewCollector _collector = new();
-    private readonly string _deviceId = DeviceIdGenerator.GenerateRandomDeviceId();
     private readonly string _clientVersion = AppVersionReader.GetDisplayVersion(Assembly.GetExecutingAssembly());
 
     private ClientConnectionPreferences _preferences;
     private EndpointPreset? _preset;
+    private X509Certificate2? _clientIdentityCert;
+    private FileServerFingerprintPinStore? _pinStore;
     private DiagSpanTlsClient? _client;
+    private Action<SessionState, string>? _clientStateHandler;
     private CancellationTokenSource? _reconnectCts;
     private Forms.NotifyIcon? _trayIcon;
     private Forms.ToolStripMenuItem? _trayStatusItem;
@@ -36,6 +39,8 @@ public partial class MainWindow : Window
     private bool _isInitializing = true;
     private bool _isSubmitting;
     private bool _forceExit;
+    private bool _isShuttingDown;
+    private bool _shutdownCompleted;
 
     public MainWindow()
     {
@@ -50,6 +55,7 @@ public partial class MainWindow : Window
 
         VersionTextBlock.Text = $"v{_clientVersion}";
 
+        InitializeClientIdentityAndPinStore();
         PopulateOptionCombos();
         ApplyInitialEndpointAndPreferences();
         InitializeTrayIcon();
@@ -57,6 +63,32 @@ public partial class MainWindow : Window
         Closing += OnWindowClosing;
         _isInitializing = false;
         UpdateUiForState(SessionState.Disconnected, "Status.Disconnected");
+    }
+
+    private void InitializeClientIdentityAndPinStore()
+    {
+        try
+        {
+            _clientIdentityCert = ClientEnvironmentServices.LoadOrCreateClientIdentityCertificate();
+            var fpHex = SpkiFingerprint.ComputeHex(_clientIdentityCert);
+            ClientFingerprintTextBox.Text = SpkiFingerprint.FormatForDisplay(fpHex);
+        }
+        catch
+        {
+            _clientIdentityCert = null;
+            ClientFingerprintTextBox.Text = string.Empty;
+            ErrorTextBlock.Text = GetStr("ErrorIdentityInitFailed");
+        }
+
+        try
+        {
+            _pinStore = new FileServerFingerprintPinStore(ClientEnvironmentServices.GetServerPinStoreFilePath());
+        }
+        catch
+        {
+            _pinStore = null;
+            ErrorTextBlock.Text = GetStr("ErrorPinStoreCorrupted");
+        }
     }
 
     private void PopulateOptionCombos()
@@ -188,14 +220,15 @@ public partial class MainWindow : Window
         ClientEnvironmentServices.SavePreferences(_preferences);
     }
 
-    private async void OnConnectClick(object sender, RoutedEventArgs e)
+    private void OnResetServerPinClick(object sender, RoutedEventArgs e)
     {
-        if (_isSubmitting)
+        ErrorTextBlock.Text = string.Empty;
+
+        if (_pinStore is null)
         {
+            ErrorTextBlock.Text = GetStr("ErrorPinStoreCorrupted");
             return;
         }
-
-        ErrorTextBlock.Text = string.Empty;
 
         var rawHost = ServerHostTextBox.Text?.Trim();
         if (string.IsNullOrWhiteSpace(rawHost))
@@ -210,20 +243,80 @@ public partial class MainWindow : Window
             return;
         }
 
-        var pairingCode = PairingCodeTextBox.Text?.Trim();
-        if (string.IsNullOrWhiteSpace(pairingCode))
+        var existingPin = _pinStore.GetPinnedFingerprint(rawHost, port);
+        if (existingPin is null)
         {
-            ErrorTextBlock.Text = GetStr("ErrorMissingCode");
+            CurrentTaskTextBlock.Text = GetStr("StatusPinNotFound");
             return;
         }
 
-        // Clear pairing code input immediately after reading so it is never retained.
-        PairingCodeTextBox.Text = string.Empty;
+        var confirm = System.Windows.MessageBox.Show(
+            this,
+            $"{GetStr("ConfirmResetPinMessage")}\n\n{EndpointPinKey.Normalize(rawHost, port)}\n{SpkiFingerprint.FormatForDisplay(existingPin)}",
+            GetStr("ConfirmResetPinTitle"),
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning,
+            MessageBoxResult.No);
+
+        if (confirm != MessageBoxResult.Yes)
+        {
+            return;
+        }
+
+        try
+        {
+            if (_pinStore.ResetPin(rawHost, port))
+            {
+                CurrentTaskTextBlock.Text = GetStr("StatusPinResetDone");
+            }
+        }
+        catch
+        {
+            ErrorTextBlock.Text = GetStr("ErrorPinStoreCorrupted");
+        }
+    }
+
+    private async void OnConnectClick(object sender, RoutedEventArgs e)
+    {
+        if (_isSubmitting)
+        {
+            return;
+        }
+
+        ErrorTextBlock.Text = string.Empty;
+
+        if (_clientIdentityCert is null)
+        {
+            ErrorTextBlock.Text = GetStr("ErrorIdentityInitFailed");
+            return;
+        }
+
+        if (_pinStore is null)
+        {
+            ErrorTextBlock.Text = GetStr("ErrorPinStoreCorrupted");
+            return;
+        }
+
+        var rawHost = ServerHostTextBox.Text?.Trim();
+        if (string.IsNullOrWhiteSpace(rawHost))
+        {
+            ErrorTextBlock.Text = GetStr("ErrorMissingHost");
+            return;
+        }
+
+        if (!PortValidator.TryParsePort(ServerPortTextBox.Text, out var port))
+        {
+            ErrorTextBlock.Text = GetStr("ErrorInvalidPort");
+            return;
+        }
+
         _isSubmitting = true;
         ConnectButton.IsEnabled = false;
         ServerHostTextBox.IsEnabled = false;
         ServerPortTextBox.IsEnabled = false;
-        PairingCodeTextBox.IsEnabled = false;
+        ResetServerPinButton.IsEnabled = false;
+        DisconnectButton.IsEnabled = true;
+        DisconnectButton.Content = GetStr("ActionCancelRequest");
 
         try
         {
@@ -238,15 +331,19 @@ public partial class MainWindow : Window
                 {
                     TargetHost = targetHost,
                     Port = targetPort,
-                    DeviceId = _deviceId,
+                    ClientCertificate = _clientIdentityCert,
                     ClientVersion = _clientVersion,
+                    PinStore = _pinStore,
+                    ConfirmServerFingerprint = ConfirmServerFingerprintOnUiThread,
                 },
                 _collector);
 
-            client.StateChanged += OnClientStateChanged;
+            Action<SessionState, string> handler = (state, taskKey) => OnClientStateChanged(client, state, taskKey);
+            client.StateChanged += handler;
             _client = client;
+            _clientStateHandler = handler;
 
-            var result = await client.ConnectAndPairAsync(pairingCode);
+            var result = await client.ConnectAsync();
             if (!result.Succeeded)
             {
                 ErrorTextBlock.Text = MapSafeError(result.ErrorCategory);
@@ -255,7 +352,7 @@ public partial class MainWindow : Window
                 return;
             }
 
-            _connectedTargetDisplay = $"{targetHost}:{targetPort}";
+            _connectedTargetDisplay = EndpointPinKey.Normalize(targetHost, targetPort);
             _preferences = _preferences with
             {
                 LastHost = targetHost,
@@ -269,18 +366,39 @@ public partial class MainWindow : Window
         {
             _isSubmitting = false;
             var activeState = _client?.State ?? SessionState.Disconnected;
-            if (activeState is SessionState.Disconnected or SessionState.Ended)
-            {
-                ConnectButton.IsEnabled = true;
-                ServerHostTextBox.IsEnabled = true;
-                ServerPortTextBox.IsEnabled = true;
-                PairingCodeTextBox.IsEnabled = true;
-            }
+            UpdateUiForState(activeState, _client?.CurrentTaskKey ?? "Status.Disconnected");
         }
+    }
+
+    private bool ConfirmServerFingerprintOnUiThread(ServerFingerprintChallenge challenge)
+    {
+        return Dispatcher.Invoke(() =>
+        {
+            var message =
+                $"{GetStr("ConfirmFingerprintPromptPrefix")}\n\n" +
+                $"Target: {challenge.EndpointKey}\n" +
+                $"SHA-256 (SPKI):\n{challenge.FormattedFingerprint}";
+
+            var answer = System.Windows.MessageBox.Show(
+                this,
+                message,
+                GetStr("ConfirmFingerprintTitle"),
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning,
+                MessageBoxResult.No);
+
+            return answer == MessageBoxResult.Yes;
+        });
     }
 
     private async void OnDisconnectClick(object sender, RoutedEventArgs e)
     {
+        if (_isSubmitting)
+        {
+            _client?.CancelPendingConnect();
+            return;
+        }
+
         await DisconnectAsync();
     }
 
@@ -293,10 +411,16 @@ public partial class MainWindow : Window
         UpdateUiForState(SessionState.Disconnected, "Status.Disconnected");
     }
 
-    private void OnClientStateChanged(SessionState state, string taskKey)
+    private void OnClientStateChanged(DiagSpanTlsClient sourceClient, SessionState state, string taskKey)
     {
         Dispatcher.BeginInvoke(() =>
         {
+            // Ignore stale/late callbacks from any previous or disposed client instance.
+            if (!ReferenceEquals(_client, sourceClient))
+            {
+                return;
+            }
+
             UpdateUiForState(state, taskKey);
 
             if (state == SessionState.TemporarilyOffline)
@@ -307,7 +431,7 @@ public partial class MainWindow : Window
             {
                 CancelReconnectLoop();
                 _connectedTargetDisplay = null;
-                ErrorTextBlock.Text = GetStr("StatusSessionEndedNeedNewCode");
+                ErrorTextBlock.Text = GetStr("StatusSessionEnded");
             }
         });
     }
@@ -376,10 +500,16 @@ public partial class MainWindow : Window
     private async Task DisposeCurrentClientAsync()
     {
         var client = _client;
+        var handler = _clientStateHandler;
         _client = null;
+        _clientStateHandler = null;
         if (client is not null)
         {
-            client.StateChanged -= OnClientStateChanged;
+            if (handler is not null)
+            {
+                client.StateChanged -= handler;
+            }
+
             await client.DisposeAsync();
         }
     }
@@ -387,21 +517,25 @@ public partial class MainWindow : Window
     private void UpdateUiForState(SessionState state, string taskKey)
     {
         var isIdle = state is SessionState.Disconnected or SessionState.Ended;
+        var isPending = state is SessionState.Authenticating or SessionState.AwaitingApproval;
         var isOffline = state == SessionState.TemporarilyOffline;
 
         ConnectButton.IsEnabled = isIdle && !_isSubmitting;
-        DisconnectButton.IsEnabled = !isIdle;
-        DisconnectButton.Content = isOffline
-            ? GetStr("ActionCancelReconnect")
-            : GetStr("ActionDisconnect");
+        DisconnectButton.IsEnabled = !isIdle || _isSubmitting;
+        DisconnectButton.Content = isPending || _isSubmitting
+            ? GetStr("ActionCancelRequest")
+            : isOffline
+                ? GetStr("ActionCancelReconnect")
+                : GetStr("ActionDisconnect");
 
         ServerHostTextBox.IsEnabled = isIdle && !_isSubmitting;
         ServerPortTextBox.IsEnabled = isIdle && !_isSubmitting;
-        PairingCodeTextBox.IsEnabled = isIdle && !_isSubmitting;
+        ResetServerPinButton.IsEnabled = isIdle && !_isSubmitting;
 
         StatusBadgeText.Text = state switch
         {
             SessionState.Connected => GetStr("StatusSharingOverview"),
+            SessionState.AwaitingApproval => GetStr("StatusAwaitingApproval"),
             SessionState.TemporarilyOffline => GetStr("StatusTemporarilyOffline"),
             SessionState.Authenticating => GetStr("StatusVerifyingServer"),
             _ => GetStr("StatusDisconnected"),
@@ -410,6 +544,7 @@ public partial class MainWindow : Window
         StatusBadge.Background = state switch
         {
             SessionState.Connected => GetBrush("StatusOnlineBrush"),
+            SessionState.AwaitingApproval => GetBrush("StatusOfflineBrush"),
             SessionState.TemporarilyOffline => GetBrush("StatusOfflineBrush"),
             _ => GetBrush("StatusNeutralBrush"),
         };
@@ -417,6 +552,7 @@ public partial class MainWindow : Window
         CurrentTaskTextBlock.Text = taskKey switch
         {
             "Status.VerifyingServer" => GetStr("StatusVerifyingServer"),
+            "Status.AwaitingApproval" => GetStr("StatusAwaitingApproval"),
             "Status.CollectingOverview" => GetStr("StatusCollectingOverview"),
             "Status.SharingOverview" => GetStr("StatusSharingOverview"),
             "Status.TemporarilyOffline" => GetStr("StatusTemporarilyOffline"),
@@ -440,12 +576,18 @@ public partial class MainWindow : Window
     private string MapSafeError(SafeErrorCategory category) =>
         category switch
         {
+            SafeErrorCategory.ServerFingerprintMismatch => GetStr("ErrorServerFingerprintMismatch"),
             SafeErrorCategory.CertificateValidationFailed => GetStr("ErrorCertificateValidation"),
             SafeErrorCategory.TlsHandshakeFailed => GetStr("ErrorCertificateValidation"),
-            SafeErrorCategory.AuthenticationRejected => GetStr("AuthFailedSafe"),
+            SafeErrorCategory.ApprovalRejected => GetStr("ErrorApprovalRejected"),
+            SafeErrorCategory.ApprovalTimedOut => GetStr("ErrorApprovalTimedOut"),
+            SafeErrorCategory.ApprovalCancelled => GetStr("ErrorApprovalCancelled"),
+            SafeErrorCategory.RateLimited => GetStr("ErrorRateLimited"),
+            SafeErrorCategory.DuplicateIdentityActive => GetStr("ErrorDuplicateIdentity"),
+            SafeErrorCategory.ProtocolViolation => GetStr("ErrorProtocolMismatch"),
             SafeErrorCategory.Timeout => GetStr("ErrorTimeout"),
             SafeErrorCategory.Unavailable => GetStr("ErrorConnectUnavailable"),
-            _ => GetStr("AuthFailedSafe"),
+            _ => GetStr("ErrorAuthGeneric"),
         };
 
     private void RestoreFromTray()
@@ -470,6 +612,11 @@ public partial class MainWindow : Window
 
     private async void OnWindowClosing(object? sender, CancelEventArgs e)
     {
+        if (_shutdownCompleted)
+        {
+            return;
+        }
+
         if (!_forceExit && _preferences.CloseBehavior == CloseBehavior.MinimizeToTray)
         {
             e.Cancel = true;
@@ -483,9 +630,27 @@ public partial class MainWindow : Window
             return;
         }
 
-        CancelReconnectLoop();
-        await DisposeCurrentClientAsync();
-        DisposeTrayIcon();
+        e.Cancel = true;
+        if (_isShuttingDown)
+        {
+            return;
+        }
+
+        _isShuttingDown = true;
+        IsEnabled = false;
+        try
+        {
+            CancelReconnectLoop();
+            await DisposeCurrentClientAsync();
+        }
+        finally
+        {
+            DisposeTrayIcon();
+            _clientIdentityCert?.Dispose();
+            _clientIdentityCert = null;
+            _shutdownCompleted = true;
+            _ = Dispatcher.BeginInvoke(new Action(Close));
+        }
     }
 
     private void DisposeTrayIcon()
@@ -499,11 +664,9 @@ public partial class MainWindow : Window
         }
     }
 
-    private string GetStr(string key)
-        => TryFindResource(key) as string ?? key;
+    private string GetStr(string key) => TryFindResource(key) as string ?? key;
 
-    private MediaBrush GetBrush(string key)
-        => TryFindResource(key) as MediaBrush ?? MediaBrushes.Gray;
+    private MediaBrush GetBrush(string key) => TryFindResource(key) as MediaBrush ?? MediaBrushes.Gray;
 
     private sealed record EnumChoice<T>(T Value, string Label);
 }

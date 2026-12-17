@@ -9,7 +9,7 @@ public sealed class TestTimeProvider : TimeProvider
 
     public TestTimeProvider(DateTimeOffset? initialUtcNow = null)
     {
-        _utcNow = initialUtcNow ?? new DateTimeOffset(2026, 12, 15, 12, 0, 0, TimeSpan.Zero);
+        _utcNow = initialUtcNow ?? DateTimeOffset.UtcNow;
     }
 
     public override DateTimeOffset GetUtcNow() => _utcNow;

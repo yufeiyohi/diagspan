@@ -1,19 +1,25 @@
+using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography.X509Certificates;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Data;
+using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
 using DiagSpan.Core.Audit;
-using DiagSpan.Core.Auth;
 using DiagSpan.Core.Configuration;
 using DiagSpan.Core.Overview;
 using DiagSpan.Core.Security;
 using DiagSpan.Core.Sessions;
+using DiagSpan.Core.Storage;
 using DiagSpan.Core.Transport;
 using DiagSpan.Server.Services;
 
@@ -22,15 +28,21 @@ namespace DiagSpan.Server;
 public partial class MainWindow : Window
 {
     private readonly DeviceSelectionGuard _selectionGuard = new();
-    private readonly DispatcherTimer _codeTimer = new() { Interval = TimeSpan.FromSeconds(1) };
+    private readonly DispatcherTimer _uiTimer = new() { Interval = TimeSpan.FromSeconds(1) };
+    private readonly ObservableCollection<PendingApprovalItem> _pendingItems = new();
+    private readonly HashSet<string> _notifiedPendingRequestIds = new(StringComparer.Ordinal);
 
+    private SqliteTrustedDeviceStore? _trustedDeviceStore;
     private ServerPreferences _preferences;
+    private X509Certificate2? _serverIdentityCert;
     private DiagSpanTlsServer? _server;
-    private X509Certificate2? _activeServerCertificate;
-    private IssuedPairingCode? _activePairingCode;
     private bool _isInitializing = true;
+    private bool _isUpdatingDeviceList;
     private bool _isRefreshingOverview;
-    private string? _lastSelectedSessionId;
+    private bool _isShuttingDown;
+    private bool _shutdownCompleted;
+    private bool _rightClickHitValidItem;
+    private string? _selectedClientKeyId;
 
     public MainWindow()
     {
@@ -40,18 +52,71 @@ public partial class MainWindow : Window
         ServerEnvironmentServices.ApplyLanguageAndTheme(Application.Current, _preferences.Language, _preferences.Theme);
 
         VersionTextBlock.Text = $"v{AppVersionReader.GetDisplayVersion(Assembly.GetExecutingAssembly())}";
+        PendingApprovalsItemsControl.ItemsSource = _pendingItems;
 
+        if (!InitializeTrustedDeviceStore())
+        {
+            Closing += OnWindowClosing;
+            _isInitializing = false;
+            Loaded += (_, _) =>
+            {
+                MessageBox.Show(
+                    this,
+                    GetStr("ErrorDatabaseInitFailed"),
+                    GetStr("AppTitle"),
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Error);
+                _shutdownCompleted = true;
+                Close();
+            };
+            return;
+        }
+
+        InitializeServerIdentity();
         PopulateOptionCombos();
         PopulateBindAddresses();
-        RefreshCertificates();
-        ApplyPreferencesToInputs();
+        PortTextBox.Text = _preferences.Port.ToString(CultureInfo.InvariantCulture);
 
-        _codeTimer.Tick += OnCodeTimerTick;
-        _codeTimer.Start();
+        _uiTimer.Tick += OnUiTimerTick;
+        _uiTimer.Start();
 
         Closing += OnWindowClosing;
         _isInitializing = false;
         UpdateServiceUiState();
+        RefreshPendingApprovals();
+        RefreshDeviceListAndDetails();
+    }
+
+    private bool InitializeTrustedDeviceStore()
+    {
+        try
+        {
+            _trustedDeviceStore = new SqliteTrustedDeviceStore(ServerEnvironmentServices.GetTrustedDevicesDatabasePath());
+            return true;
+        }
+        catch
+        {
+            _trustedDeviceStore = null;
+            SetLastError(GetStr("ErrorDatabaseInitFailed"));
+            StartStopButton.IsEnabled = false;
+            return false;
+        }
+    }
+
+    private void InitializeServerIdentity()
+    {
+        try
+        {
+            _serverIdentityCert = ServerEnvironmentServices.LoadOrCreateServerIdentityCertificate();
+            var fpHex = SpkiFingerprint.ComputeHex(_serverIdentityCert);
+            ServerFingerprintTextBox.Text = SpkiFingerprint.FormatForDisplay(fpHex);
+        }
+        catch
+        {
+            _serverIdentityCert = null;
+            ServerFingerprintTextBox.Text = string.Empty;
+            SetLastError(GetStr("ErrorIdentityInitFailed"));
+        }
     }
 
     private void PopulateOptionCombos()
@@ -86,34 +151,6 @@ public partial class MainWindow : Window
             : addresses.FirstOrDefault() ?? IPAddress.Loopback.ToString();
     }
 
-    private void RefreshCertificates()
-    {
-        var certs = ServerEnvironmentServices.DiscoverServerCertificates();
-        CertificateComboBox.ItemsSource = certs;
-
-        if (!string.IsNullOrWhiteSpace(_preferences.CertificateThumbprint))
-        {
-            var matched = certs.FirstOrDefault(c =>
-                string.Equals(c.Thumbprint, _preferences.CertificateThumbprint, StringComparison.OrdinalIgnoreCase));
-            if (matched is not null)
-            {
-                CertificateComboBox.SelectedItem = matched;
-                return;
-            }
-        }
-
-        if (certs.Count > 0)
-        {
-            CertificateComboBox.SelectedIndex = 0;
-        }
-    }
-
-    private void ApplyPreferencesToInputs()
-    {
-        PortTextBox.Text = _preferences.Port.ToString(CultureInfo.InvariantCulture);
-        TtlMinutesTextBox.Text = _preferences.DefaultPairingCodeTtlMinutes.ToString(CultureInfo.InvariantCulture);
-    }
-
     private void OnPreferenceSelectorChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_isInitializing)
@@ -138,21 +175,32 @@ public partial class MainWindow : Window
         _isInitializing = false;
 
         UpdateServiceUiState();
+        RefreshPendingApprovals();
         RefreshDeviceListAndDetails();
     }
 
-    private void OnRefreshCertificatesClick(object sender, RoutedEventArgs e)
+    private void OnCopyServerFingerprintClick(object sender, RoutedEventArgs e)
     {
-        RefreshCertificates();
-        SetLastError(string.Empty);
+        if (!string.IsNullOrWhiteSpace(ServerFingerprintTextBox.Text))
+        {
+            Clipboard.SetText(ServerFingerprintTextBox.Text);
+            SetCurrentAction(GetStr("StatusActionCopied"));
+        }
     }
 
     private async void OnStartStopClick(object sender, RoutedEventArgs e)
     {
+        if (_trustedDeviceStore is null)
+        {
+            SetLastError(GetStr("ErrorDatabaseInitFailed"));
+            return;
+        }
+
         if (_server is not null && _server.IsRunning)
         {
-            var visibleCount = _server.SessionManager.GetVisibleSessions().Count;
-            if (visibleCount > 0)
+            var hasActive = _server.SessionManager.GetVisibleSessions().Count > 0
+                || _server.SessionManager.GetPendingApprovals().Count > 0;
+            if (hasActive)
             {
                 var confirm = MessageBox.Show(
                     this,
@@ -177,6 +225,22 @@ public partial class MainWindow : Window
     {
         SetLastError(string.Empty);
 
+        if (_trustedDeviceStore is null)
+        {
+            SetLastError(GetStr("ErrorDatabaseInitFailed"));
+            return;
+        }
+
+        if (_serverIdentityCert is null)
+        {
+            InitializeServerIdentity();
+            if (_serverIdentityCert is null)
+            {
+                SetLastError(GetStr("ErrorIdentityInitFailed"));
+                return;
+            }
+        }
+
         var rawAddress = BindAddressComboBox.Text?.Trim();
         if (string.IsNullOrWhiteSpace(rawAddress) || !IPAddress.TryParse(rawAddress, out var bindAddress))
         {
@@ -190,19 +254,6 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (CertificateComboBox.SelectedItem is not CertificateChoice certChoice)
-        {
-            SetLastError(GetStr("ErrorNoValidCertificate"));
-            return;
-        }
-
-        var loadedCert = ServerEnvironmentServices.LoadCertificate(certChoice);
-        if (loadedCert is null)
-        {
-            SetLastError(GetStr("ErrorNoValidCertificate"));
-            return;
-        }
-
         StartStopButton.IsEnabled = false;
         try
         {
@@ -210,39 +261,38 @@ public partial class MainWindow : Window
             {
                 BindAddress = bindAddress,
                 Port = port,
-                ServerCertificate = loadedCert,
+                ServerCertificate = _serverIdentityCert,
+                TrustedDeviceStore = _trustedDeviceStore,
             });
 
             server.SessionsChanged += OnServerSessionsChanged;
+            server.PendingApprovalsChanged += OnServerPendingApprovalsChanged;
             server.SafeErrorOccurred += OnServerSafeErrorOccurred;
 
             await server.StartAsync();
 
             _server = server;
-            _activeServerCertificate = loadedCert;
             _preferences = _preferences with
             {
                 BindAddress = bindAddress.ToString(),
                 Port = port,
-                CertificateThumbprint = certChoice.Thumbprint,
             };
             ServerEnvironmentServices.SavePreferences(_preferences);
             SetCurrentAction(GetStr("ServiceStatusRunning"));
         }
         catch (SocketException)
         {
-            loadedCert.Dispose();
             SetLastError(GetStr("ErrorStartFailedPortInUse"));
         }
         catch
         {
-            loadedCert.Dispose();
             SetLastError(GetStr("ErrorStartFailedGeneric"));
         }
         finally
         {
-            StartStopButton.IsEnabled = true;
+            StartStopButton.IsEnabled = _trustedDeviceStore is not null;
             UpdateServiceUiState();
+            RefreshPendingApprovals();
             RefreshDeviceListAndDetails();
         }
     }
@@ -252,14 +302,13 @@ public partial class MainWindow : Window
         var server = _server;
         _server = null;
 
-        ClearDisplayedPairingCode();
         StartStopButton.IsEnabled = false;
-
         try
         {
             if (server is not null)
             {
                 server.SessionsChanged -= OnServerSessionsChanged;
+                server.PendingApprovalsChanged -= OnServerPendingApprovalsChanged;
                 server.SafeErrorOccurred -= OnServerSafeErrorOccurred;
                 await server.StopAsync();
                 await server.DisposeAsync();
@@ -267,117 +316,164 @@ public partial class MainWindow : Window
         }
         finally
         {
-            _activeServerCertificate?.Dispose();
-            _activeServerCertificate = null;
+            _notifiedPendingRequestIds.Clear();
             _selectionGuard.Select(null);
-            _lastSelectedSessionId = null;
-            StartStopButton.IsEnabled = true;
+            StartStopButton.IsEnabled = _trustedDeviceStore is not null;
             UpdateServiceUiState();
+            RefreshPendingApprovals();
             RefreshDeviceListAndDetails();
             SetCurrentAction(GetStr("ServiceStatusStopped"));
         }
     }
 
-    private void OnIssueCodeClick(object sender, RoutedEventArgs e)
+    private async void OnApprovePendingClick(object sender, RoutedEventArgs e)
     {
-        if (_server is null || !_server.IsRunning)
+        if (_server is null || sender is not Button { Tag: string requestId })
         {
-            return;
-        }
-
-        if (!int.TryParse(TtlMinutesTextBox.Text?.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var minutes)
-            || minutes < 1 || minutes > 60)
-        {
-            SetLastError(GetStr("ErrorInvalidTtl"));
             return;
         }
 
         SetLastError(string.Empty);
-
-        if (_activePairingCode is not null)
+        try
         {
-            _server.PairingCodeStore.Revoke(_activePairingCode.CodeId);
+            var ok = await _server.ApprovePendingRequestAsync(requestId);
+            if (!ok)
+            {
+                SetLastError(GetStr("ErrorApproveFailed"));
+            }
+        }
+        catch
+        {
+            SetLastError(GetStr("ErrorDatabaseOperationFailed"));
         }
 
-        var issued = _server.PairingCodeStore.IssueCode(TimeSpan.FromMinutes(minutes));
-        _activePairingCode = issued;
-        _preferences = _preferences with { DefaultPairingCodeTtlMinutes = minutes };
-        ServerEnvironmentServices.SavePreferences(_preferences);
-
-        ActivePairingCodeTextBox.Text = issued.Code;
-        RevokeCodeButton.IsEnabled = true;
-        UpdatePairingCodeCountdown();
+        RefreshPendingApprovals();
+        RefreshDeviceListAndDetails();
     }
 
-    private void OnRevokeCodeClick(object sender, RoutedEventArgs e)
+    private async void OnRejectPendingClick(object sender, RoutedEventArgs e)
     {
-        if (_server is not null && _activePairingCode is not null)
+        if (_server is null || sender is not Button { Tag: string requestId })
         {
-            _server.PairingCodeStore.Revoke(_activePairingCode.CodeId);
-        }
-
-        ClearDisplayedPairingCode();
-    }
-
-    private void OnCodeTimerTick(object? sender, EventArgs e)
-    {
-        UpdatePairingCodeCountdown();
-    }
-
-    private void UpdatePairingCodeCountdown()
-    {
-        if (_server is null || _activePairingCode is null)
-        {
-            ActivePairingCodeTextBox.Text = GetStr("PairingCodeEmpty");
-            CodeRemainingTextBlock.Text = "--:--";
-            RevokeCodeButton.IsEnabled = false;
             return;
         }
 
-        var status = _server.PairingCodeStore.GetStatus(_activePairingCode.CodeId);
-        if (status != PairingCodeStatus.Active)
-        {
-            ClearDisplayedPairingCode();
-            return;
-        }
-
-        var remaining = _activePairingCode.ExpiresAtUtc - DateTimeOffset.UtcNow;
-        if (remaining <= TimeSpan.Zero)
-        {
-            ClearDisplayedPairingCode();
-            return;
-        }
-
-        ActivePairingCodeTextBox.Text = _activePairingCode.Code;
-        CodeRemainingTextBlock.Text = $"{(int)remaining.TotalMinutes:00}:{remaining.Seconds:00}";
-        RevokeCodeButton.IsEnabled = true;
+        await _server.RejectPendingRequestAsync(requestId);
+        RefreshPendingApprovals();
     }
 
-    private void ClearDisplayedPairingCode()
+    private void OnUiTimerTick(object? sender, EventArgs e)
     {
-        _activePairingCode = null;
-        ActivePairingCodeTextBox.Text = GetStr("PairingCodeEmpty");
-        CodeRemainingTextBlock.Text = "--:--";
-        RevokeCodeButton.IsEnabled = false;
+        if (_server is not null && _server.IsRunning)
+        {
+            RefreshPendingApprovals();
+        }
     }
 
     private void OnServerSessionsChanged()
     {
-        Dispatcher.BeginInvoke(() =>
-        {
-            UpdatePairingCodeCountdown();
-            RefreshDeviceListAndDetails();
-        });
+        Dispatcher.BeginInvoke(RefreshDeviceListAndDetails);
+    }
+
+    private void OnServerPendingApprovalsChanged()
+    {
+        Dispatcher.BeginInvoke(RefreshPendingApprovals);
     }
 
     private void OnServerSafeErrorOccurred(SafeErrorCategory category, string safeMessage)
     {
-        Dispatcher.BeginInvoke(() =>
+        Dispatcher.BeginInvoke(() => SetLastError($"{category}: {safeMessage}"));
+    }
+
+    private void RefreshPendingApprovals()
+    {
+        IReadOnlyList<PendingApprovalSnapshot> pending;
+        try
         {
-            SetLastError(category == SafeErrorCategory.AuthenticationRejected
-                ? GetStr("AuthFailedSafe")
-                : $"{category}: {safeMessage}");
-        });
+            pending = _server is not null
+                ? _server.SessionManager.GetPendingApprovals()
+                : Array.Empty<PendingApprovalSnapshot>();
+        }
+        catch
+        {
+            pending = Array.Empty<PendingApprovalSnapshot>();
+            SetLastError(GetStr("ErrorDatabaseOperationFailed"));
+        }
+
+        PendingCountTextBlock.Text = pending.Count.ToString(CultureInfo.InvariantCulture);
+        PendingCountBadge.Background = GetBrush(pending.Count > 0 ? "StatusOfflineBrush" : "StatusNeutralBrush");
+        PendingEmptyTextBlock.Visibility = pending.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+
+        var now = DateTimeOffset.UtcNow;
+        var activeIds = pending.Select(p => p.RequestId).ToHashSet(StringComparer.Ordinal);
+
+        // Remove expired/resolved items without rebuilding remaining items (preserves button focus!)
+        for (var i = _pendingItems.Count - 1; i >= 0; i--)
+        {
+            if (!activeIds.Contains(_pendingItems[i].RequestId))
+            {
+                _pendingItems.RemoveAt(i);
+            }
+        }
+
+        _notifiedPendingRequestIds.RemoveWhere(id => !activeIds.Contains(id));
+
+        var hasNewArrival = false;
+        foreach (var p in pending)
+        {
+            var secs = Math.Max(0, (int)Math.Ceiling((p.ExpiresAtUtc - now).TotalSeconds));
+            var remText = $"{secs}s";
+
+            var existing = _pendingItems.FirstOrDefault(x => string.Equals(x.RequestId, p.RequestId, StringComparison.Ordinal));
+            if (existing is not null)
+            {
+                existing.RemainingText = remText;
+            }
+            else
+            {
+                _pendingItems.Add(new PendingApprovalItem(
+                    p.RequestId,
+                    $"{p.RemoteAddress} · v{p.ClientVersion} · {SpkiFingerprint.ShortId(p.ClientKeyId)}",
+                    SpkiFingerprint.FormatForDisplay(p.ClientKeyId),
+                    remText));
+            }
+
+            if (_notifiedPendingRequestIds.Add(p.RequestId))
+            {
+                hasNewArrival = true;
+            }
+        }
+
+        // Non-blocking taskbar flash notification, strictly once per new pending request.
+        if (hasNewArrival)
+        {
+            FlashTaskbarNonBlocking();
+        }
+    }
+
+    private void FlashTaskbarNonBlocking()
+    {
+        try
+        {
+            var hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd == IntPtr.Zero)
+            {
+                return;
+            }
+
+            var info = new FLASHWINFO
+            {
+                cbSize = (uint)Marshal.SizeOf<FLASHWINFO>(),
+                hwnd = hwnd,
+                dwFlags = FLASHW_TRAY | FLASHW_TIMERNOFG,
+                uCount = 3,
+                dwTimeout = 0,
+            };
+            _ = FlashWindowEx(ref info);
+        }
+        catch
+        {
+        }
     }
 
     private void OnSearchTextChanged(object sender, TextChangedEventArgs e)
@@ -387,31 +483,226 @@ public partial class MainWindow : Window
 
     private void OnDeviceSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
+        if (_isUpdatingDeviceList)
+        {
+            return;
+        }
+
         if (DeviceListBox.SelectedItem is DeviceListItem item)
         {
-            _lastSelectedSessionId = item.SessionId;
-            _selectionGuard.Select(item.SessionId);
+            _selectedClientKeyId = item.ClientKeyId;
+            _selectionGuard.Select(item.ActiveSessionId);
         }
         else
         {
-            _lastSelectedSessionId = null;
+            _selectedClientKeyId = null;
             _selectionGuard.Select(null);
         }
 
         RenderSelectedDeviceDetails();
     }
 
-    private async void OnRefreshOverviewClick(object sender, RoutedEventArgs e)
+    private void OnDeviceListPreviewRightMouseDown(object sender, MouseButtonEventArgs e)
     {
-        var server = _server;
-        var sessionId = _lastSelectedSessionId;
-        if (server is null || string.IsNullOrEmpty(sessionId) || _isRefreshingOverview)
+        var hitItem = FindAncestor<ListBoxItem>(e.OriginalSource as DependencyObject);
+        if (hitItem is not null)
+        {
+            hitItem.IsSelected = true;
+            hitItem.Focus();
+            _rightClickHitValidItem = true;
+        }
+        else
+        {
+            _rightClickHitValidItem = false;
+            e.Handled = true;
+        }
+    }
+
+    private void OnDeviceListDoubleClick(object sender, MouseButtonEventArgs e)
+    {
+        if (FindAncestor<ListBoxItem>(e.OriginalSource as DependencyObject) is not null
+            && DeviceListBox.SelectedItem is DeviceListItem)
+        {
+            EditSelectedFriendlyName();
+        }
+    }
+
+    private void OnDeviceListKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.F2 && DeviceListBox.SelectedItem is DeviceListItem)
+        {
+            e.Handled = true;
+            EditSelectedFriendlyName();
+        }
+    }
+
+    private void OnDeviceContextMenuOpened(object sender, RoutedEventArgs e)
+    {
+        if (!_rightClickHitValidItem && sender is ContextMenu menu)
+        {
+            menu.IsOpen = false;
+            return;
+        }
+
+        var device = GetSelectedManagedDevice();
+        if (device is null && sender is ContextMenu emptyMenu)
+        {
+            emptyMenu.IsOpen = false;
+            return;
+        }
+
+        var isOnline = device?.IsOnline == true && _server is not null;
+
+        MenuRenameItem.IsEnabled = device is not null;
+        MenuCopyRealNameItem.IsEnabled = device is not null;
+        MenuCopyIpItem.IsEnabled = device is not null;
+        MenuRefreshItem.IsEnabled = isOnline && !_isRefreshingOverview;
+        MenuDisconnectItem.IsEnabled = isOnline;
+        MenuDeleteRevokeItem.IsEnabled = device is not null;
+    }
+
+    private void OnEditFriendlyNameClick(object sender, RoutedEventArgs e)
+    {
+        EditSelectedFriendlyName();
+    }
+
+    private void EditSelectedFriendlyName()
+    {
+        var device = GetSelectedManagedDevice();
+        if (device is null || _trustedDeviceStore is null)
         {
             return;
         }
 
-        var snapshot = server.SessionManager.GetSession(sessionId);
-        if (snapshot is null || snapshot.State != SessionState.Connected)
+        var updated = ShowRenameDialog(device.FriendlyName ?? string.Empty);
+        if (updated is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var saved = _server is not null
+                ? _server.SessionManager.UpdateFriendlyName(device.ClientKeyId, updated)
+                : _trustedDeviceStore.UpdateFriendlyName(device.ClientKeyId, updated);
+
+            if (saved)
+            {
+                SetLastError(string.Empty);
+                SetCurrentAction(GetStr("StatusActionNoteSaved"));
+                RefreshDeviceListAndDetails();
+            }
+            else
+            {
+                SetLastError(GetStr("ErrorDatabaseOperationFailed"));
+            }
+        }
+        catch
+        {
+            SetLastError(GetStr("ErrorDatabaseOperationFailed"));
+        }
+    }
+
+    private string? ShowRenameDialog(string currentFriendlyName)
+    {
+        var dialog = new Window
+        {
+            Owner = this,
+            Title = GetStr("DialogRenameTitle"),
+            Width = 420,
+            Height = 190,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            ResizeMode = ResizeMode.NoResize,
+            Background = GetBrush("AppBackgroundBrush"),
+            Foreground = GetBrush("TextPrimaryBrush"),
+        };
+
+        var root = new StackPanel { Margin = new Thickness(16) };
+        root.Children.Add(new TextBlock
+        {
+            Text = GetStr("DialogRenameHint"),
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 10),
+        });
+
+        var inputBox = new TextBox
+        {
+            Text = currentFriendlyName,
+            Padding = new Thickness(6, 5, 6, 5),
+            Margin = new Thickness(0, 0, 0, 14),
+        };
+        root.Children.Add(inputBox);
+
+        var buttons = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+        };
+
+        var okButton = new Button
+        {
+            Content = GetStr("DialogOk"),
+            Width = 84,
+            Padding = new Thickness(10, 4, 10, 4),
+            Margin = new Thickness(0, 0, 8, 0),
+            IsDefault = true,
+        };
+        okButton.Click += (_, _) => dialog.DialogResult = true;
+
+        var cancelButton = new Button
+        {
+            Content = GetStr("DialogCancel"),
+            Width = 84,
+            Padding = new Thickness(10, 4, 10, 4),
+            IsCancel = true,
+        };
+
+        buttons.Children.Add(okButton);
+        buttons.Children.Add(cancelButton);
+        root.Children.Add(buttons);
+        dialog.Content = root;
+
+        dialog.Loaded += (_, _) =>
+        {
+            inputBox.Focus();
+            inputBox.SelectAll();
+        };
+
+        return dialog.ShowDialog() == true ? inputBox.Text : null;
+    }
+
+    private void OnCopyRealNameClick(object sender, RoutedEventArgs e)
+    {
+        var device = GetSelectedManagedDevice();
+        if (device is not null && !string.IsNullOrWhiteSpace(device.ComputerName))
+        {
+            Clipboard.SetText(device.ComputerName);
+            SetCurrentAction(GetStr("StatusActionCopied"));
+        }
+    }
+
+    private void OnCopyIpClick(object sender, RoutedEventArgs e)
+    {
+        var device = GetSelectedManagedDevice();
+        if (device is not null && !string.IsNullOrWhiteSpace(device.LastIp))
+        {
+            Clipboard.SetText(device.LastIp);
+            SetCurrentAction(GetStr("StatusActionCopied"));
+        }
+    }
+
+    private async void OnRefreshOverviewClick(object sender, RoutedEventArgs e)
+    {
+        var server = _server;
+        var device = GetSelectedManagedDevice();
+        if (server is null || device is null || !device.IsOnline || string.IsNullOrEmpty(device.ActiveSessionId) || _isRefreshingOverview)
+        {
+            return;
+        }
+
+        var sessionId = device.ActiveSessionId;
+        var session = server.SessionManager.GetSession(sessionId);
+        if (session is null || session.State != SessionState.Connected)
         {
             return;
         }
@@ -421,7 +712,7 @@ public partial class MainWindow : Window
         SetCurrentAction(GetStr("StatusActionRefreshing"));
         SetLastError(string.Empty);
 
-        var expectedSeq = snapshot.RefreshSequence + 1;
+        var expectedSeq = session.RefreshSequence + 1;
         _selectionGuard.RecordRefreshRequest(sessionId, expectedSeq);
 
         try
@@ -447,94 +738,217 @@ public partial class MainWindow : Window
         }
     }
 
-    private async void OnEndSessionClick(object sender, RoutedEventArgs e)
+    private async void OnDisconnectSessionClick(object sender, RoutedEventArgs e)
     {
         var server = _server;
-        var sessionId = _lastSelectedSessionId;
-        if (server is null || string.IsNullOrEmpty(sessionId))
+        var device = GetSelectedManagedDevice();
+        if (server is null || device is null || string.IsNullOrEmpty(device.ActiveSessionId))
         {
             return;
         }
 
-        _selectionGuard.NotifyDisconnected(sessionId);
-        await server.RevokeSessionAsync(sessionId);
-        _lastSelectedSessionId = null;
-        _selectionGuard.Select(null);
+        _selectionGuard.NotifyDisconnected(device.ActiveSessionId);
+        await server.DisconnectSessionAsync(device.ActiveSessionId);
+        SetCurrentAction(GetStr("StatusActionDisconnected"));
         RefreshDeviceListAndDetails();
     }
 
-    private void OnSaveNoteClick(object sender, RoutedEventArgs e)
+    private async void OnDeleteRevokeDeviceClick(object sender, RoutedEventArgs e)
     {
-        var server = _server;
-        var sessionId = _lastSelectedSessionId;
-        if (server is null || string.IsNullOrEmpty(sessionId))
+        var device = GetSelectedManagedDevice();
+        if (device is null || _trustedDeviceStore is null)
         {
             return;
         }
 
-        var noteText = DetailLocalNoteTextBox.Text;
-        if (server.SessionManager.SetLocalNote(sessionId, noteText))
+        var friendlyDisplay = string.IsNullOrWhiteSpace(device.FriendlyName)
+            ? GetStr("FieldNotSet")
+            : device.FriendlyName;
+        var detailsSummary =
+            $"{GetStr("ConfirmDeleteFriendlyNameLabel")}: {friendlyDisplay}\n" +
+            $"{GetStr("ConfirmDeleteRealNameLabel")}: {device.ComputerName}\n" +
+            $"{GetStr("ConfirmDeleteShortIdLabel")}: {SpkiFingerprint.ShortId(device.ClientKeyId)}\n\n" +
+            GetStr("ConfirmDeleteDeviceMessage");
+
+        var confirm = MessageBox.Show(
+            this,
+            detailsSummary,
+            GetStr("ConfirmDeleteTitle"),
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning,
+            MessageBoxResult.No);
+
+        if (confirm != MessageBoxResult.Yes)
         {
-            SetCurrentAction(GetStr("StatusActionNoteSaved"));
+            return;
+        }
+
+        if (!string.IsNullOrEmpty(device.ActiveSessionId))
+        {
+            _selectionGuard.NotifyDisconnected(device.ActiveSessionId);
+        }
+
+        try
+        {
+            bool deleted;
+            if (_server is not null)
+            {
+                var result = await _server.RevokeAndDeleteDeviceAsync(device.ClientKeyId);
+                deleted = result.DeletedFromStore;
+            }
+            else
+            {
+                deleted = _trustedDeviceStore.Delete(device.ClientKeyId);
+            }
+
+            if (!deleted)
+            {
+                SetLastError(GetStr("ErrorDeleteDeviceFailed"));
+                RefreshDeviceListAndDetails();
+                return;
+            }
+
+            SetLastError(string.Empty);
+            _selectedClientKeyId = null;
+            _selectionGuard.Select(null);
+            SetCurrentAction(GetStr("StatusActionRevoked"));
             RefreshDeviceListAndDetails();
         }
+        catch
+        {
+            SetLastError(GetStr("ErrorDatabaseOperationFailed"));
+        }
+    }
+
+    private IReadOnlyList<ManagedDeviceSnapshot> LoadAllManagedDevices()
+    {
+        if (_trustedDeviceStore is null)
+        {
+            return Array.Empty<ManagedDeviceSnapshot>();
+        }
+
+        try
+        {
+            if (_server is not null)
+            {
+                return _server.SessionManager.GetAllManagedDevices();
+            }
+
+            return _trustedDeviceStore.GetAll()
+                .Select(d => new ManagedDeviceSnapshot(
+                    d.ClientKeyId,
+                    d.ComputerName,
+                    d.FriendlyName,
+                    d.LastIp,
+                    d.ClientVersion,
+                    d.FirstApprovedAtUtc,
+                    d.LastSeenAtUtc,
+                    SessionState.Disconnected,
+                    null,
+                    null,
+                    null,
+                    null))
+                .ToList();
+        }
+        catch
+        {
+            SetLastError(GetStr("ErrorDatabaseOperationFailed"));
+            return Array.Empty<ManagedDeviceSnapshot>();
+        }
+    }
+
+    private ManagedDeviceSnapshot? GetSelectedManagedDevice()
+    {
+        if (string.IsNullOrEmpty(_selectedClientKeyId))
+        {
+            return null;
+        }
+
+        return LoadAllManagedDevices().FirstOrDefault(d =>
+            string.Equals(d.ClientKeyId, _selectedClientKeyId, StringComparison.OrdinalIgnoreCase));
     }
 
     private void RefreshDeviceListAndDetails()
     {
-        if (_server is null)
-        {
-            OnlineCountTextBlock.Text = "0";
-            DeviceListBox.ItemsSource = Array.Empty<DeviceListItem>();
-            EmptyListHintTextBlock.Visibility = Visibility.Visible;
-            RenderSelectedDeviceDetails();
-            return;
-        }
-
-        var visible = _server.SessionManager.GetVisibleSessions();
-        OnlineCountTextBlock.Text = _server.SessionManager.GetOnlineCount().ToString(CultureInfo.InvariantCulture);
+        var allDevices = LoadAllManagedDevices();
+        var onlineCount = allDevices.Count(d => d.State == SessionState.Connected);
+        var offlineCount = allDevices.Count - onlineCount;
+        OnlineCountTextBlock.Text = onlineCount.ToString(CultureInfo.InvariantCulture);
+        OfflineCountTextBlock.Text = offlineCount.ToString(CultureInfo.InvariantCulture);
 
         var query = SearchTextBox.Text?.Trim();
         var filtered = string.IsNullOrEmpty(query)
-            ? visible
-            : visible.Where(s =>
-                s.ComputerName.Contains(query, StringComparison.OrdinalIgnoreCase)
-                || s.DeviceId.Contains(query, StringComparison.OrdinalIgnoreCase)
-                || s.RemoteAddress.Contains(query, StringComparison.OrdinalIgnoreCase)
-                || (!string.IsNullOrEmpty(s.LocalNote) && s.LocalNote.Contains(query, StringComparison.OrdinalIgnoreCase)))
+            ? allDevices
+            : allDevices.Where(d =>
+                d.ComputerName.Contains(query, StringComparison.OrdinalIgnoreCase)
+                || (!string.IsNullOrEmpty(d.FriendlyName) && d.FriendlyName.Contains(query, StringComparison.OrdinalIgnoreCase))
+                || d.LastIp.Contains(query, StringComparison.OrdinalIgnoreCase)
+                || d.ClientKeyId.Contains(query, StringComparison.OrdinalIgnoreCase))
                 .ToList();
 
-        var onlineBrush = GetBrush("StatusOnlineBrush");
-        var offlineBrush = GetBrush("StatusOfflineBrush");
+        var filteredOnlineCount = filtered.Count(d => d.State == SessionState.Connected);
+        var filteredOfflineCount = filtered.Count - filteredOnlineCount;
+        var onlineGroupLabel = $"{GetStr("GroupOnlineDevices")} ({filteredOnlineCount})";
+        var offlineGroupLabel = $"{GetStr("GroupOfflineDevices")} ({filteredOfflineCount})";
 
-        var items = filtered.Select(s =>
+        var onlineBrush = GetBrush("StatusOnlineBrush");
+        var tempOfflineBrush = GetBrush("StatusOfflineBrush");
+        var offlineBrush = GetBrush("StatusNeutralBrush");
+
+        var items = filtered.Select(d =>
         {
-            var isOnline = s.State == SessionState.Connected;
-            var shortId = s.DeviceId.Length > 12 ? s.DeviceId[..12] : s.DeviceId;
+            var isOnline = d.State == SessionState.Connected;
+            var (statusText, statusBrush) = d.State switch
+            {
+                SessionState.Connected => (GetStr("StatusConnected"), onlineBrush),
+                SessionState.TemporarilyOffline => (GetStr("StatusTemporarilyOffline"), tempOfflineBrush),
+                _ => (GetStr("StatusOffline"), offlineBrush),
+            };
+
+            var subtitle = string.IsNullOrWhiteSpace(d.FriendlyName)
+                ? $"{d.LastIp} · {SpkiFingerprint.ShortId(d.ClientKeyId)}"
+                : $"{d.ComputerName} · {d.LastIp}";
+
             return new DeviceListItem(
-                s.SessionId,
-                s.ComputerName,
-                $"{s.RemoteAddress} · {shortId}",
-                isOnline ? GetStr("StatusConnected") : GetStr("StatusTemporarilyOffline"),
-                isOnline ? onlineBrush : offlineBrush);
+                d.ClientKeyId,
+                d.ActiveSessionId,
+                d.DisplayName,
+                subtitle,
+                statusText,
+                statusBrush,
+                isOnline ? onlineGroupLabel : offlineGroupLabel);
         }).ToList();
 
-        DeviceListBox.ItemsSource = items;
-        EmptyListHintTextBlock.Visibility = items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        var preservedKeyId = _selectedClientKeyId;
+        var viewSource = new CollectionViewSource { Source = items };
+        viewSource.GroupDescriptions.Add(new PropertyGroupDescription(nameof(DeviceListItem.GroupHeader)));
 
-        if (!string.IsNullOrEmpty(_lastSelectedSessionId))
+        _isUpdatingDeviceList = true;
+        try
         {
-            var match = items.FirstOrDefault(i => string.Equals(i.SessionId, _lastSelectedSessionId, StringComparison.Ordinal));
-            if (match is not null)
+            DeviceListBox.ItemsSource = viewSource.View;
+            EmptyListHintTextBlock.Visibility = items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+
+            if (!string.IsNullOrEmpty(preservedKeyId))
             {
-                DeviceListBox.SelectedItem = match;
+                var match = items.FirstOrDefault(i =>
+                    string.Equals(i.ClientKeyId, preservedKeyId, StringComparison.OrdinalIgnoreCase));
+                if (match is not null)
+                {
+                    DeviceListBox.SelectedItem = match;
+                    _selectedClientKeyId = match.ClientKeyId;
+                    _selectionGuard.Select(match.ActiveSessionId);
+                }
+                else if (allDevices.All(d => !string.Equals(d.ClientKeyId, preservedKeyId, StringComparison.OrdinalIgnoreCase)))
+                {
+                    _selectedClientKeyId = null;
+                    _selectionGuard.Select(null);
+                }
             }
-            else
-            {
-                _selectionGuard.NotifyDisconnected(_lastSelectedSessionId);
-                _lastSelectedSessionId = null;
-                _selectionGuard.Select(null);
-            }
+        }
+        finally
+        {
+            _isUpdatingDeviceList = false;
         }
 
         RenderSelectedDeviceDetails();
@@ -542,56 +956,49 @@ public partial class MainWindow : Window
 
     private void RenderSelectedDeviceDetails()
     {
-        if (_server is null || string.IsNullOrEmpty(_lastSelectedSessionId))
+        var device = GetSelectedManagedDevice();
+        if (device is null)
         {
             OverviewScrollViewer.Visibility = Visibility.Collapsed;
             SelectDevicePromptTextBlock.Visibility = Visibility.Visible;
             RefreshOverviewButton.IsEnabled = false;
-            EndSessionButton.IsEnabled = false;
-            return;
-        }
-
-        var snapshot = _server.SessionManager.GetSession(_lastSelectedSessionId);
-        if (snapshot is null || snapshot.State == SessionState.Ended)
-        {
-            OverviewScrollViewer.Visibility = Visibility.Collapsed;
-            SelectDevicePromptTextBlock.Visibility = Visibility.Visible;
-            RefreshOverviewButton.IsEnabled = false;
-            EndSessionButton.IsEnabled = false;
+            DisconnectSessionButton.IsEnabled = false;
+            DeleteRevokeButton.IsEnabled = false;
+            EditFriendlyNameButton.IsEnabled = false;
             return;
         }
 
         SelectDevicePromptTextBlock.Visibility = Visibility.Collapsed;
         OverviewScrollViewer.Visibility = Visibility.Visible;
 
-        var isOnline = snapshot.State == SessionState.Connected;
+        var isOnline = device.IsOnline && _server is not null;
         OfflineNoticeBorder.Visibility = isOnline ? Visibility.Collapsed : Visibility.Visible;
+        EditFriendlyNameButton.IsEnabled = true;
         RefreshOverviewButton.IsEnabled = isOnline && !_isRefreshingOverview;
-        EndSessionButton.IsEnabled = true;
+        DisconnectSessionButton.IsEnabled = isOnline;
+        DeleteRevokeButton.IsEnabled = true;
 
-        var ov = snapshot.LatestOverview;
-        DetailComputerName.Text = ov is not null ? FormatField(ov.ComputerName) : snapshot.ComputerName;
-        DetailDeviceId.Text = snapshot.DeviceId;
-        DetailSessionId.Text = snapshot.SessionId;
-        DetailRemoteAddress.Text = snapshot.RemoteAddress;
+        var ov = device.LatestOverview;
+        DetailFriendlyName.Text = string.IsNullOrWhiteSpace(device.FriendlyName)
+            ? GetStr("FieldNotSet")
+            : device.FriendlyName;
+        DetailComputerName.Text = ov is not null ? FormatField(ov.ComputerName) : device.ComputerName;
+        DetailClientKeyId.Text = SpkiFingerprint.FormatForDisplay(device.ClientKeyId);
+        DetailRemoteAddress.Text = device.LastIp;
         DetailReadOnlyScope.Text = GetStr("ScopeBasicOverview");
         DetailWindowsVersion.Text = ov is not null ? FormatField(ov.WindowsVersion) : GetStr("FieldUnavailablePrefix");
         DetailWindowsBuild.Text = ov is not null ? FormatField(ov.WindowsBuild) : GetStr("FieldUnavailablePrefix");
         DetailOsArchitecture.Text = ov is not null ? FormatField(ov.OsArchitecture) : GetStr("FieldUnavailablePrefix");
         DetailUptime.Text = ov is not null ? FormatUptimeField(ov.Uptime) : GetStr("FieldUnavailablePrefix");
-        DetailClientVersion.Text = ov?.ClientVersion ?? GetStr("FieldUnavailablePrefix");
-        DetailConnectedAt.Text = snapshot.ConnectedAtUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+        DetailClientVersion.Text = ov?.ClientVersion ?? device.ClientVersion;
+        DetailFirstApprovedAt.Text = device.FirstApprovedAtUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+        DetailLastSeenAt.Text = device.LastSeenAtUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
         DetailCollectedAt.Text = ov is not null
             ? ov.CollectedAtUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)
             : GetStr("FieldUnavailablePrefix");
-        DetailReceivedAt.Text = snapshot.LastReceivedAtUtc.HasValue
-            ? snapshot.LastReceivedAtUtc.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)
+        DetailReceivedAt.Text = device.LastReceivedAtUtc.HasValue
+            ? device.LastReceivedAtUtc.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)
             : GetStr("FieldUnavailablePrefix");
-
-        if (!DetailLocalNoteTextBox.IsKeyboardFocused)
-        {
-            DetailLocalNoteTextBox.Text = snapshot.LocalNote ?? string.Empty;
-        }
     }
 
     private string FormatField(OverviewField<string> field)
@@ -638,48 +1045,124 @@ public partial class MainWindow : Window
         ServiceStatusText.Text = running ? GetStr("ServiceStatusRunning") : GetStr("ServiceStatusStopped");
         ServiceStatusBadge.Background = GetBrush(running ? "StatusOnlineBrush" : "StatusNeutralBrush");
 
-        BindAddressComboBox.IsEnabled = !running;
-        PortTextBox.IsEnabled = !running;
-        CertificateComboBox.IsEnabled = !running;
-        RefreshCertsButton.IsEnabled = !running;
-        IssueCodeButton.IsEnabled = running;
-
-        if (!running)
-        {
-            ClearDisplayedPairingCode();
-        }
-        else
-        {
-            UpdatePairingCodeCountdown();
-        }
+        BindAddressComboBox.IsEnabled = !running && _trustedDeviceStore is not null;
+        PortTextBox.IsEnabled = !running && _trustedDeviceStore is not null;
     }
 
     private void SetCurrentAction(string text) => CurrentActionTextBlock.Text = text;
     private void SetLastError(string text) => LastErrorTextBlock.Text = text;
 
-    private string GetStr(string key)
-        => TryFindResource(key) as string ?? key;
-
-    private Brush GetBrush(string key)
-        => TryFindResource(key) as Brush ?? Brushes.Gray;
+    private string GetStr(string key) => TryFindResource(key) as string ?? key;
+    private Brush GetBrush(string key) => TryFindResource(key) as Brush ?? Brushes.Gray;
 
     private async void OnWindowClosing(object? sender, CancelEventArgs e)
     {
-        _codeTimer.Stop();
-        _codeTimer.Tick -= OnCodeTimerTick;
-
-        if (_server is not null)
+        if (_shutdownCompleted)
         {
-            await StopServerAsync();
+            return;
+        }
+
+        e.Cancel = true;
+        if (_isShuttingDown)
+        {
+            return;
+        }
+
+        _isShuttingDown = true;
+        IsEnabled = false;
+        _uiTimer.Stop();
+        _uiTimer.Tick -= OnUiTimerTick;
+
+        try
+        {
+            if (_server is not null)
+            {
+                await StopServerAsync();
+            }
+        }
+        finally
+        {
+            _trustedDeviceStore?.Dispose();
+            _trustedDeviceStore = null;
+            _serverIdentityCert?.Dispose();
+            _serverIdentityCert = null;
+            _shutdownCompleted = true;
+            _ = Dispatcher.BeginInvoke(new Action(Close));
         }
     }
 
+    private static T? FindAncestor<T>(DependencyObject? current) where T : DependencyObject
+    {
+        while (current is not null)
+        {
+            if (current is T match)
+            {
+                return match;
+            }
+
+            current = VisualTreeHelper.GetParent(current);
+        }
+
+        return null;
+    }
+
+    private const uint FLASHW_TRAY = 0x00000002;
+    private const uint FLASHW_TIMERNOFG = 0x0000000C;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FLASHWINFO
+    {
+        public uint cbSize;
+        public IntPtr hwnd;
+        public uint dwFlags;
+        public uint uCount;
+        public uint dwTimeout;
+    }
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool FlashWindowEx(ref FLASHWINFO pwfi);
+
     private sealed record EnumChoice<T>(T Value, string Label);
 
+    private sealed class PendingApprovalItem : INotifyPropertyChanged
+    {
+        private string _remainingText;
+
+        public PendingApprovalItem(string requestId, string headline, string fingerprintDisplay, string remainingText)
+        {
+            RequestId = requestId;
+            Headline = headline;
+            FingerprintDisplay = fingerprintDisplay;
+            _remainingText = remainingText;
+        }
+
+        public event PropertyChangedEventHandler? PropertyChanged;
+
+        public string RequestId { get; }
+        public string Headline { get; }
+        public string FingerprintDisplay { get; }
+
+        public string RemainingText
+        {
+            get => _remainingText;
+            set
+            {
+                if (!string.Equals(_remainingText, value, StringComparison.Ordinal))
+                {
+                    _remainingText = value;
+                    PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(RemainingText)));
+                }
+            }
+        }
+    }
+
     private sealed record DeviceListItem(
-        string SessionId,
-        string ComputerName,
+        string ClientKeyId,
+        string? ActiveSessionId,
+        string DisplayName,
         string Subtitle,
         string StatusText,
-        Brush StatusBrush);
+        Brush StatusBrush,
+        string GroupHeader);
 }

@@ -170,10 +170,6 @@ public static class PreferenceSerializer
         {
             BindAddress = string.IsNullOrWhiteSpace(preferences.BindAddress) ? null : preferences.BindAddress.Trim(),
             Port = PortValidator.IsValidPort(preferences.Port) ? preferences.Port : 8443,
-            CertificateThumbprint = string.IsNullOrWhiteSpace(preferences.CertificateThumbprint)
-                ? null
-                : preferences.CertificateThumbprint.Trim(),
-            DefaultPairingCodeTtlMinutes = Math.Clamp(preferences.DefaultPairingCodeTtlMinutes, 1, 60),
             Language = Enum.IsDefined(preferences.Language) ? preferences.Language : AppLanguage.System,
             Theme = Enum.IsDefined(preferences.Theme) ? preferences.Theme : AppTheme.System,
         };
@@ -195,10 +191,6 @@ public static class PreferenceSerializer
         {
             BindAddress = string.IsNullOrWhiteSpace(parsed.BindAddress) ? null : parsed.BindAddress.Trim(),
             Port = PortValidator.IsValidPort(parsed.Port) ? parsed.Port : 8443,
-            CertificateThumbprint = string.IsNullOrWhiteSpace(parsed.CertificateThumbprint)
-                ? null
-                : parsed.CertificateThumbprint.Trim(),
-            DefaultPairingCodeTtlMinutes = Math.Clamp(parsed.DefaultPairingCodeTtlMinutes, 1, 60),
             Language = Enum.IsDefined(parsed.Language) ? parsed.Language : AppLanguage.System,
             Theme = Enum.IsDefined(parsed.Theme) ? parsed.Theme : AppTheme.System,
         };

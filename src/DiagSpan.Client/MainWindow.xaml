@@ -4,10 +4,10 @@
         Title="{DynamicResource AppTitle}"
         Background="{DynamicResource AppBackgroundBrush}"
         Foreground="{DynamicResource TextPrimaryBrush}"
-        Width="560"
-        Height="640"
-        MinWidth="480"
-        MinHeight="540">
+        Width="580"
+        Height="660"
+        MinWidth="490"
+        MinHeight="560">
     <Grid Margin="14">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
@@ -53,7 +53,7 @@
         <!-- Single-window top-to-bottom body -->
         <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
             <StackPanel>
-                <!-- Connection Form -->
+                <!-- Connection Form (no pairing code) -->
                 <Border Background="{DynamicResource CardBackgroundBrush}"
                         BorderBrush="{DynamicResource BorderSubtleBrush}"
                         BorderThickness="1"
@@ -86,18 +86,25 @@
                             </StackPanel>
                         </Grid>
 
-                        <TextBlock Text="{DynamicResource LabelPairingCode}"
+                        <TextBlock Text="{DynamicResource LabelClientFingerprint}"
                                    Foreground="{DynamicResource TextSecondaryBrush}"
+                                   FontSize="12"
                                    Margin="0,0,0,4" />
-                        <TextBox x:Name="PairingCodeTextBox"
+                        <TextBox x:Name="ClientFingerprintTextBox"
+                                 IsReadOnly="True"
                                  FontFamily="Consolas"
-                                 FontSize="14"
-                                 Padding="6,5" />
-                        <TextBlock Text="{DynamicResource PairingCodeHint}"
-                                   Foreground="{DynamicResource TextSecondaryBrush}"
-                                   FontSize="11"
-                                   Margin="0,4,0,0"
-                                   TextWrapping="Wrap" />
+                                 FontSize="11"
+                                 Padding="6,4"
+                                 Background="{DynamicResource SubtleSurfaceBrush}"
+                                 Foreground="{DynamicResource TextPrimaryBrush}"
+                                 BorderBrush="{DynamicResource BorderSubtleBrush}" />
+
+                        <Button x:Name="ResetServerPinButton"
+                                Content="{DynamicResource ActionResetServerTrust}"
+                                HorizontalAlignment="Left"
+                                Padding="10,4"
+                                Margin="0,10,0,0"
+                                Click="OnResetServerPinClick" />
                     </StackPanel>
                 </Border>
 

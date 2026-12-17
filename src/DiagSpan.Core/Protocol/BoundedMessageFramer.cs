@@ -9,22 +9,24 @@ namespace DiagSpan.Core.Protocol;
 
 public static class ProtocolConstants
 {
-    public const int CurrentVersion = 1;
+    public const int CurrentVersion = 2;
     public const int LengthPrefixBytes = 4;
     public const int MaxMessageBytes = 64 * 1024;
 }
 
 public enum ProtocolMessageType
 {
-    PairRequest = 1,
-    PairResponse = 2,
-    ResumeRequest = 3,
-    ResumeResponse = 4,
-    OverviewSnapshot = 5,
-    RefreshOverviewRequest = 6,
-    EndSessionNotice = 7,
-    ErrorNotice = 8,
-    OverviewAck = 9,
+    ConnectRequest = 1,
+    ConnectPending = 2,
+    ConnectResponse = 3,
+    ResumeRequest = 4,
+    ResumeResponse = 5,
+    OverviewSnapshot = 6,
+    RefreshOverviewRequest = 7,
+    EndSessionNotice = 8,
+    ErrorNotice = 9,
+    OverviewAck = 10,
+    ConnectConfirm = 11,
 }
 
 public sealed class ProtocolException : Exception
@@ -43,19 +45,23 @@ public sealed record ProtocolEnvelope(
     ProtocolMessageType Type,
     JsonElement Payload);
 
-public sealed record PairRequestPayload(
-    string PairingCode,
-    string DeviceId,
-    string ComputerName,
+public sealed record ConnectRequestPayload(
     string ClientVersion);
 
-public sealed record PairResponsePayload(
-    bool Succeeded,
+public sealed record ConnectPendingPayload(
+    string RequestId,
+    DateTimeOffset ExpiresAtUtc);
+
+public sealed record ConnectResponsePayload(
+    bool Approved,
     string? SessionId,
     string? ResumeToken,
     DateTimeOffset? SessionExpiresAtUtc,
     SafeErrorCategory ErrorCategory,
     string SafeMessage);
+
+public sealed record ConnectConfirmPayload(
+    string SessionId);
 
 public sealed record ResumeRequestPayload(
     string SessionId,
