@@ -1511,6 +1511,99 @@ public sealed class ReleaseGateRegressionTests
         }
     }
 
+    [Fact]
+    public async Task GracefulClose_ClientDisconnectAfterRefresh_WaitsForPeerCloseAndEndsAsClientDisconnected()
+    {
+        using var pki = EphemeralTestPki.Create();
+        var clock = new TestTimeProvider();
+
+        await using var server = new DiagSpanTlsServer(
+            new DiagSpanServerOptions
+            {
+                BindAddress = IPAddress.Loopback,
+                Port = 0,
+                ServerCertificate = pki.ServerCert,
+            },
+            timeProvider: clock);
+
+        await server.StartAsync();
+        Assert.NotNull(server.BoundEndPoint);
+
+        var pinStore = new InMemoryServerFingerprintPinStore();
+        pinStore.SavePin("127.0.0.1", server.BoundEndPoint.Port, pki.ServerFingerprintHex);
+
+        var collector = new SyntheticOverviewCollector("GRACEFUL-CLOSE-PC", clientVersion: "0.1.2", timeProvider: clock);
+        await using var client = new DiagSpanTlsClient(
+            new DiagSpanClientOptions
+            {
+                TargetHost = "127.0.0.1",
+                Port = server.BoundEndPoint.Port,
+                ClientCertificate = pki.ClientCertA,
+                ClientVersion = "0.1.2",
+                PinStore = pinStore,
+            },
+            collector,
+            clock);
+
+        var auth = await EphemeralTestPki.ConnectAndApproveAsync(server, client);
+        Assert.True(auth.Succeeded);
+
+        var refreshGateArmed = 0;
+        var serverPausedBeforeNextRead = new ManualResetEventSlim(false);
+        var allowServerNextRead = new ManualResetEventSlim(false);
+        var serverObservedFinalState = new TaskCompletionSource<DeviceSessionSnapshot>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+
+        void OnServerSessionsChanged()
+        {
+            var latest = server.SessionManager.GetSession(auth.SessionId!);
+            if (latest is { State: SessionState.Connected, RefreshSequence: > 0 }
+                && Interlocked.CompareExchange(ref refreshGateArmed, 2, 1) == 1)
+            {
+                serverPausedBeforeNextRead.Set();
+                allowServerNextRead.Wait(TimeSpan.FromSeconds(5));
+                return;
+            }
+
+            if (latest is not null && latest.State != SessionState.Connected)
+            {
+                serverObservedFinalState.TrySetResult(latest);
+            }
+        }
+
+        server.SessionsChanged += OnServerSessionsChanged;
+        try
+        {
+            Volatile.Write(ref refreshGateArmed, 1);
+            Assert.True(await server.RequestOverviewRefreshAsync(auth.SessionId!).WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.True(serverPausedBeforeNextRead.Wait(TimeSpan.FromSeconds(5)));
+
+            // Client initiates graceful disconnect while server has NOT started its next ReadEnvelopeAsync yet.
+            var disconnectTask = client.DisconnectAsync();
+
+            // Must NOT tear down the stream prematurely before peer processes EndSessionNotice and closes.
+            await Task.Delay(250);
+            Assert.Equal(SessionState.Ended, client.State);
+            Assert.False(client.CanAttemptResume);
+            Assert.False(disconnectTask.IsCompleted);
+
+            // Release server to read EndSessionNotice and close cleanly.
+            allowServerNextRead.Set();
+
+            await disconnectTask.WaitAsync(TimeSpan.FromSeconds(3));
+            var finalSession = await serverObservedFinalState.Task.WaitAsync(TimeSpan.FromSeconds(3));
+
+            Assert.Equal(SessionState.Ended, finalSession.State);
+            Assert.Equal(SessionEndReason.ClientDisconnected, finalSession.EndReason);
+            Assert.Equal(0, server.SessionManager.GetOnlineCount());
+        }
+        finally
+        {
+            allowServerNextRead.Set();
+            server.SessionsChanged -= OnServerSessionsChanged;
+        }
+    }
+
     private static bool ValidateExpectedClientCertificate(X509Certificate? certificate, string expectedClientKeyId)
     {
         if (certificate is null)
