@@ -6,7 +6,12 @@
     <UseWindowsForms>true</UseWindowsForms>
     <RootNamespace>DiagSpan.Client</RootNamespace>
     <AssemblyName>DiagSpan.Client</AssemblyName>
+    <ApplicationIcon>Assets/DiagSpan.Client.ico</ApplicationIcon>
   </PropertyGroup>
+
+  <ItemGroup>
+    <Resource Include="Assets/DiagSpan.Client.ico" />
+  </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\DiagSpan.Core\DiagSpan.Core.csproj" />

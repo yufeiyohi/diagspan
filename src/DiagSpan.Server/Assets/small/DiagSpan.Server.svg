@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img">
+  <title>DiagSpan Server — Pulse rack · compact</title>
+  <defs>
+    <linearGradient id="box" x1="0" y1="0" x2="0.6" y2="1"><stop offset="0.0" stop-color="#148cf6"/><stop offset="1.0" stop-color="#104fd2"/></linearGradient>
+  </defs>
+  <rect x="16" y="16" width="224" height="128" rx="28" fill="url(#box)"/>
+  <path d="M48 86H86L106 51L140 116L161 81H208" fill="none" stroke="white" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="16" y="160" width="224" height="80" rx="23" fill="#1656c9"/>
+  <circle cx="59" cy="200" r="17" fill="#87ffdd"/>
+</svg>

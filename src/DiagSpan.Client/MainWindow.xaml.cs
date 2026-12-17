@@ -19,6 +19,8 @@ namespace DiagSpan.Client;
 
 public partial class MainWindow : Window
 {
+    private const string TrayIconResourceUri = "pack://application:,,,/Assets/DiagSpan.Client.ico";
+
     private readonly WindowsSystemOverviewCollector _collector = new();
     private readonly string _clientVersion = AppVersionReader.GetDisplayVersion(Assembly.GetExecutingAssembly());
 
@@ -30,6 +32,7 @@ public partial class MainWindow : Window
     private Action<SessionState, string>? _clientStateHandler;
     private CancellationTokenSource? _reconnectCts;
     private Forms.NotifyIcon? _trayIcon;
+    private Icon? _ownedTrayIcon;
     private Forms.ToolStripMenuItem? _trayStatusItem;
     private Forms.ToolStripMenuItem? _trayRestoreItem;
     private Forms.ToolStripMenuItem? _trayDisconnectItem;
@@ -146,15 +149,45 @@ public partial class MainWindow : Window
         menu.Items.Add(_trayDisconnectItem);
         menu.Items.Add(_trayExitItem);
 
-        _trayIcon = new Forms.NotifyIcon
+        var loadedIcon = TryLoadTrayIcon();
+        try
         {
-            Icon = SystemIcons.Information,
-            Visible = false,
-            ContextMenuStrip = menu,
-        };
+            _trayIcon = new Forms.NotifyIcon
+            {
+                Icon = loadedIcon ?? SystemIcons.Information,
+                Visible = false,
+                ContextMenuStrip = menu,
+            };
+            _ownedTrayIcon = loadedIcon;
+        }
+        catch
+        {
+            loadedIcon?.Dispose();
+            throw;
+        }
         _trayIcon.DoubleClick += (_, _) => Dispatcher.BeginInvoke(RestoreFromTray);
 
         RefreshTrayTexts();
+    }
+
+    private static Icon? TryLoadTrayIcon()
+    {
+        try
+        {
+            var resourceInfo = System.Windows.Application.GetResourceStream(
+                new Uri(TrayIconResourceUri, UriKind.Absolute));
+            if (resourceInfo?.Stream is null)
+            {
+                return null;
+            }
+
+            using var iconStream = resourceInfo.Stream;
+            return new Icon(iconStream, Forms.SystemInformation.SmallIconSize);
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private void RefreshTrayTexts()
@@ -682,13 +715,18 @@ public partial class MainWindow : Window
 
     private void DisposeTrayIcon()
     {
-        var icon = _trayIcon;
+        var trayIcon = _trayIcon;
         _trayIcon = null;
-        if (icon is not null)
+        if (trayIcon is not null)
         {
-            icon.Visible = false;
-            icon.Dispose();
+            trayIcon.Visible = false;
+            trayIcon.Icon = null;
+            trayIcon.Dispose();
         }
+
+        var ownedIcon = _ownedTrayIcon;
+        _ownedTrayIcon = null;
+        ownedIcon?.Dispose();
     }
 
     private string GetStr(string key) => TryFindResource(key) as string ?? key;

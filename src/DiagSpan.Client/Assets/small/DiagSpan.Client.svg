@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img">
+  <title>DiagSpan Client — Pulse display · compact</title>
+  <defs>
+    <linearGradient id="box" x1="0" y1="0" x2="0.6" y2="1"><stop offset="0.0" stop-color="#07b697"/><stop offset="1.0" stop-color="#03766e"/></linearGradient>
+  </defs>
+  <path d="M96 174H160V215H96Z" fill="#056961"/>
+  <rect x="62" y="208" width="132" height="32" rx="16" fill="#04947f"/>
+  <rect x="8" y="20" width="240" height="158" rx="27" stroke="#3ddfc3" stroke-width="13" fill="url(#box)"/>
+  <path d="M48 102H86L106 67L140 132L161 97H208" fill="none" stroke="white" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

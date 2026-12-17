@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img">
+  <title>DiagSpan Client — Pulse display</title>
+  <defs>
+    <linearGradient id="foot" x1="0.15" y1="0" x2="0.65" y2="1"><stop offset="0.0" stop-color="#16cdb5"/><stop offset="1.0" stop-color="#00796e"/></linearGradient>
+    <linearGradient id="stand" x1="0" y1="0" x2="0" y2="1"><stop offset="0.0" stop-color="#004e51"/><stop offset="1.0" stop-color="#08ab94"/></linearGradient>
+    <linearGradient id="back" x1="0.3" y1="0" x2="0.6" y2="1"><stop offset="0.0" stop-color="#008c83"/><stop offset="1.0" stop-color="#005259"/></linearGradient>
+    <linearGradient id="frame" x1="0.15" y1="0" x2="0.6" y2="1"><stop offset="0.0" stop-color="#8cffe3"/><stop offset="0.5" stop-color="#2bdeba"/><stop offset="1.0" stop-color="#02a28e"/></linearGradient>
+    <linearGradient id="screen" x1="0.08" y1="0" x2="0.87" y2="1"><stop offset="0" stop-color="#1dc9ab"/><stop offset="0.42" stop-color="#05ad97"/><stop offset="1" stop-color="#00666c"/></linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1"><stop offset="0.0" stop-color="#c6fff2"/><stop offset="1.0" stop-color="#36d6ba"/></linearGradient>
+  </defs>
+  <path d="M100 175H156L162 216H94Z" fill="url(#stand)"/>
+  <rect x="64" y="212" width="128" height="24" rx="12" fill="url(#back)"/>
+  <rect x="64" y="210" width="128" height="19" rx="9.5" fill="url(#foot)"/>
+  <rect x="10" y="32" width="236" height="162" rx="31" fill="url(#back)"/>
+  <rect x="10" y="25" width="236" height="161" rx="31" fill="url(#frame)"/>
+  <rect x="12" y="27" width="232" height="157" rx="29" fill="none" stroke="url(#rim)" stroke-width="3"/>
+  <rect x="27" y="42" width="202" height="127" rx="16" fill="url(#screen)"/>
+  <path d="M27 117V58Q27 42 43 42H203Q145 96 27 117Z" fill="#fff" opacity=".12"/>
+  <path d="M54 110H92L111 74L137 138L156 105H202" fill="none" stroke="#fff" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

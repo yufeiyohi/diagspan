@@ -608,6 +608,7 @@ public partial class MainWindow : Window
         var dialog = new Window
         {
             Owner = this,
+            Icon = this.Icon,
             Title = GetStr("DialogRenameTitle"),
             Width = 420,
             Height = 190,

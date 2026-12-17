@@ -5,7 +5,12 @@
     <UseWPF>true</UseWPF>
     <RootNamespace>DiagSpan.Server</RootNamespace>
     <AssemblyName>DiagSpan.Server</AssemblyName>
+    <ApplicationIcon>Assets/DiagSpan.Server.ico</ApplicationIcon>
   </PropertyGroup>
+
+  <ItemGroup>
+    <Resource Include="Assets/DiagSpan.Server.ico" />
+  </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\DiagSpan.Core\DiagSpan.Core.csproj" />
