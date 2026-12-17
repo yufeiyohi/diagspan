@@ -27,6 +27,7 @@ public enum ProtocolMessageType
     ErrorNotice = 9,
     OverviewAck = 10,
     ConnectConfirm = 11,
+    ConnectReady = 12,
 }
 
 public sealed class ProtocolException : Exception
@@ -61,6 +62,9 @@ public sealed record ConnectResponsePayload(
     string SafeMessage);
 
 public sealed record ConnectConfirmPayload(
+    string SessionId);
+
+public sealed record ConnectReadyPayload(
     string SessionId);
 
 public sealed record ResumeRequestPayload(

@@ -38,6 +38,7 @@ public partial class MainWindow : Window
     private string? _connectedTargetDisplay;
     private bool _isInitializing = true;
     private bool _isSubmitting;
+    private bool _cancelCurrentSubmitRequested;
     private bool _forceExit;
     private bool _isShuttingDown;
     private bool _shutdownCompleted;
@@ -243,7 +244,17 @@ public partial class MainWindow : Window
             return;
         }
 
-        var existingPin = _pinStore.GetPinnedFingerprint(rawHost, port);
+        string? existingPin;
+        try
+        {
+            existingPin = _pinStore.GetPinnedFingerprint(rawHost, port);
+        }
+        catch
+        {
+            ErrorTextBlock.Text = GetStr("ErrorPinStoreCorrupted");
+            return;
+        }
+
         if (existingPin is null)
         {
             CurrentTaskTextBlock.Text = GetStr("StatusPinNotFound");
@@ -311,6 +322,7 @@ public partial class MainWindow : Window
         }
 
         _isSubmitting = true;
+        _cancelCurrentSubmitRequested = false;
         ConnectButton.IsEnabled = false;
         ServerHostTextBox.IsEnabled = false;
         ServerPortTextBox.IsEnabled = false;
@@ -321,6 +333,12 @@ public partial class MainWindow : Window
         try
         {
             await DisposeCurrentClientAsync();
+            if (_cancelCurrentSubmitRequested)
+            {
+                await DisconnectAsync();
+                ErrorTextBlock.Text = MapSafeError(SafeErrorCategory.ApprovalCancelled);
+                return;
+            }
 
             var resolved = EndpointResolver.Resolve(rawHost, port, _preferences, _preset);
             var targetHost = resolved?.Host ?? rawHost;
@@ -344,6 +362,13 @@ public partial class MainWindow : Window
             _clientStateHandler = handler;
 
             var result = await client.ConnectAsync();
+            if (_cancelCurrentSubmitRequested)
+            {
+                await DisconnectAsync();
+                ErrorTextBlock.Text = MapSafeError(SafeErrorCategory.ApprovalCancelled);
+                return;
+            }
+
             if (!result.Succeeded)
             {
                 ErrorTextBlock.Text = MapSafeError(result.ErrorCategory);
@@ -365,6 +390,7 @@ public partial class MainWindow : Window
         finally
         {
             _isSubmitting = false;
+            _cancelCurrentSubmitRequested = false;
             var activeState = _client?.State ?? SessionState.Disconnected;
             UpdateUiForState(activeState, _client?.CurrentTaskKey ?? "Status.Disconnected");
         }
@@ -395,6 +421,7 @@ public partial class MainWindow : Window
     {
         if (_isSubmitting)
         {
+            _cancelCurrentSubmitRequested = true;
             _client?.CancelPendingConnect();
             return;
         }
@@ -423,7 +450,7 @@ public partial class MainWindow : Window
 
             UpdateUiForState(state, taskKey);
 
-            if (state == SessionState.TemporarilyOffline)
+            if (state == SessionState.TemporarilyOffline && !_cancelCurrentSubmitRequested)
             {
                 StartReconnectLoop();
             }

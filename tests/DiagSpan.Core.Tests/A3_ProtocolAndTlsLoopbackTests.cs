@@ -554,7 +554,7 @@ public sealed class A3_ProtocolAndTlsLoopbackTests
             File.WriteAllText(invalidEntryPath, """{"127.0.0.1:8443":"not-a-sha256"}""");
             Assert.Throws<InvalidDataException>(() => new FileServerFingerprintPinStore(invalidEntryPath));
 
-            // 3. Write failure rolls back in-memory state cleanly
+            // 3. Conflicting save must not overwrite existing pin, and IO failure must fail safely without stale cache or bypass
             var validPath = Path.Combine(tempRoot, "pins.json");
             var store = new FileServerFingerprintPinStore(validPath);
             const string fp1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -562,13 +562,15 @@ public sealed class A3_ProtocolAndTlsLoopbackTests
             store.SavePin("127.0.0.1", 8443, fp1);
             Assert.Equal(fp1, store.GetPinnedFingerprint("127.0.0.1", 8443));
 
-            // Replace file with a directory of the same name to force File.Move failure
+            Assert.ThrowsAny<InvalidOperationException>(() => store.SavePin("127.0.0.1", 8443, fp2));
+            Assert.Equal(fp1, store.GetPinnedFingerprint("127.0.0.1", 8443));
+
+            // Replace file with a directory of the same name to force disk IO failure
             File.Delete(validPath);
             Directory.CreateDirectory(validPath);
 
-            Assert.ThrowsAny<Exception>(() => store.SavePin("127.0.0.1", 8443, fp2));
-            // In-memory state must still hold fp1 (rolled back!)
-            Assert.Equal(fp1, store.GetPinnedFingerprint("127.0.0.1", 8443));
+            Assert.ThrowsAny<IOException>(() => store.SavePin("127.0.0.1", 9443, fp2));
+            Assert.ThrowsAny<IOException>(() => store.GetPinnedFingerprint("127.0.0.1", 8443));
         }
         finally
         {

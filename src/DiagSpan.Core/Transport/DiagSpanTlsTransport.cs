@@ -280,7 +280,9 @@ public sealed class DiagSpanTlsServer : IAsyncDisposable
 
     public async Task<bool> RequestOverviewRefreshAsync(string sessionId, CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(sessionId) || !_connections.TryGetValue(sessionId, out var conn))
+        if (string.IsNullOrWhiteSpace(sessionId)
+            || !_connections.TryGetValue(sessionId, out var conn)
+            || !conn.IsReadyForRefresh)
         {
             return false;
         }
@@ -659,16 +661,14 @@ public sealed class DiagSpanTlsServer : IAsyncDisposable
 
                         authenticatedSessionId = committed.SessionId;
                         activeConn = new ActiveSessionConnection(authenticatedSessionId, authenticatedClientKeyId, tcpClient, sslStream);
-                        _connections[authenticatedSessionId] = activeConn;
-
-                        var verifiedSnap = SessionManager.GetSession(authenticatedSessionId);
-                        if (verifiedSnap is null
-                            || verifiedSnap.State != SessionState.Connected
-                            || !SessionManager.IsTrusted(authenticatedClientKeyId))
+                        if (!await RegisterVerifyAndSendConnectReadyAsync(
+                            activeConn,
+                            authenticatedSessionId,
+                            authenticatedClientKeyId,
+                            serverCt).ConfigureAwait(false))
                         {
                             explicitEnd = true;
-                            SessionManager.EndSession(authenticatedSessionId, SessionEndReason.ServerRevoked);
-                            await activeConn.SendEndNoticeBestEffortAsync(SessionEndReason.ServerRevoked, serverCt).ConfigureAwait(false);
+                            NotifySessionsChanged();
                             return;
                         }
                     }
@@ -838,6 +838,49 @@ public sealed class DiagSpanTlsServer : IAsyncDisposable
     }
 
     /// <summary>
+    /// Registers the newly committed connection, re-checks for concurrent device revocation/deletion,
+    /// and delivers the final <c>ConnectReady(sessionId)</c> receipt via the serialized write lock.
+    /// Immediately cleans up the session and connection registry if verification or delivery fails.
+    /// </summary>
+    private async Task<bool> RegisterVerifyAndSendConnectReadyAsync(
+        ActiveSessionConnection activeConn,
+        string sessionId,
+        string clientKeyId,
+        CancellationToken serverCt)
+    {
+        _connections[sessionId] = activeConn;
+
+        var verifiedSnap = SessionManager.GetSession(sessionId);
+        if (verifiedSnap is null
+            || verifiedSnap.State != SessionState.Connected
+            || !SessionManager.IsTrusted(clientKeyId))
+        {
+            SessionManager.EndSession(sessionId, SessionEndReason.ServerRevoked);
+            _connections.TryRemove(KeyValuePair.Create(sessionId, activeConn));
+            await activeConn.SendEndNoticeBestEffortAsync(SessionEndReason.ServerRevoked, serverCt).ConfigureAwait(false);
+            return false;
+        }
+
+        try
+        {
+            using var readyCts = CancellationTokenSource.CreateLinkedTokenSource(serverCt, activeConn.CancellationToken);
+            var readyEnvelope = BoundedMessageFramer.CreateEnvelope(
+                ProtocolMessageType.ConnectReady,
+                new ConnectReadyPayload(sessionId));
+            await activeConn.WriteEnvelopeAsync(readyEnvelope, Options.IoTimeout, readyCts.Token)
+                .ConfigureAwait(false);
+            activeConn.MarkReadyForRefresh();
+            return true;
+        }
+        catch
+        {
+            SessionManager.EndSession(sessionId, SessionEndReason.ClientDisconnected);
+            _connections.TryRemove(KeyValuePair.Create(sessionId, activeConn));
+            return false;
+        }
+    }
+
+    /// <summary>
     /// Registers the resumed connection BEFORE sending ResumeResponse, re-checks for concurrent device
     /// revocation/deletion to close any TOCTOU window, and immediately ends the session if sending fails
     /// so no ghost online session can remain.
@@ -865,6 +908,7 @@ public sealed class DiagSpanTlsServer : IAsyncDisposable
         try
         {
             await activeConn.WriteEnvelopeAsync(responseEnvelope, Options.IoTimeout, serverCt).ConfigureAwait(false);
+            activeConn.MarkReadyForRefresh();
             return true;
         }
         catch
@@ -1014,22 +1058,21 @@ public sealed class DiagSpanTlsServer : IAsyncDisposable
                     var committed = SessionManager.CommitPreparedApproval(prepared);
                     if (!committed.Succeeded || string.IsNullOrEmpty(committed.SessionId))
                     {
+                        await SendErrorBestEffortAsync(
+                            sslStream,
+                            committed.ErrorCategory,
+                            committed.SafeMessage).ConfigureAwait(false);
                         waiter.SetCompleted(false);
                         return null;
                     }
 
                     var activeConn = new ActiveSessionConnection(committed.SessionId, clientKeyId, tcpClient, sslStream);
-                    _connections[committed.SessionId] = activeConn;
-
-                    // Re-verify against concurrent deletion/revocation right after registration.
-                    var verifiedSnap = SessionManager.GetSession(committed.SessionId);
-                    if (verifiedSnap is null
-                        || verifiedSnap.State != SessionState.Connected
-                        || !SessionManager.IsTrusted(clientKeyId))
+                    if (!await RegisterVerifyAndSendConnectReadyAsync(
+                        activeConn,
+                        committed.SessionId,
+                        clientKeyId,
+                        serverCt).ConfigureAwait(false))
                     {
-                        SessionManager.EndSession(committed.SessionId, SessionEndReason.ServerRevoked);
-                        _connections.TryRemove(KeyValuePair.Create(committed.SessionId, activeConn));
-                        await activeConn.SendEndNoticeBestEffortAsync(SessionEndReason.ServerRevoked, serverCt).ConfigureAwait(false);
                         activeConn.Dispose();
                         NotifySessionsChanged();
                         waiter.SetCompleted(false);
@@ -1234,6 +1277,7 @@ public sealed class DiagSpanTlsServer : IAsyncDisposable
         private readonly CancellationTokenSource _connCts = new();
         private readonly ConcurrentDictionary<long, TaskCompletionSource<bool>> _refreshWaiters = new();
         private int _closed;
+        private volatile bool _readyForRefresh;
 
         public ActiveSessionConnection(string sessionId, string clientKeyId, TcpClient tcpClient, SslStream sslStream)
         {
@@ -1246,7 +1290,10 @@ public sealed class DiagSpanTlsServer : IAsyncDisposable
         public string SessionId { get; }
         public string ClientKeyId { get; }
         public bool IsClosed => Volatile.Read(ref _closed) != 0;
+        public bool IsReadyForRefresh => _readyForRefresh && !IsClosed;
         public CancellationToken CancellationToken => _connCts.Token;
+
+        public void MarkReadyForRefresh() => _readyForRefresh = true;
 
         public TaskCompletionSource<bool> RegisterRefreshWaiter(long sequence)
         {
@@ -1357,12 +1404,17 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
 {
     private readonly SemaphoreSlim _operationLock = new(1, 1);
     private readonly SemaphoreSlim _writeLock = new(1, 1);
+    private readonly object _sessionSync = new();
+    private readonly Queue<(SessionState State, string TaskKey)> _stateNotifications = new();
     private readonly ConcurrentDictionary<long, TaskCompletionSource<bool>> _ackWaiters = new();
     private readonly TimeProvider _timeProvider;
 
     private TcpClient? _tcpClient;
     private SslStream? _sslStream;
     private CancellationTokenSource? _sessionCts;
+    private CancellationToken _activeSessionToken;
+    private bool _activeTransportExited;
+    private bool _isDispatchingStateNotifications;
     private CancellationTokenSource? _connectAttemptCts;
     private Task? _receiveLoopTask;
     private SessionState _state = SessionState.Disconnected;
@@ -1370,7 +1422,7 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
     private string? _sessionId;
     private string? _resumeToken;
     private DateTimeOffset? _sessionExpiresAtUtc;
-    private bool _allowReconnect;
+    private volatile bool _allowReconnect;
 
     public DiagSpanTlsClient(
         DiagSpanClientOptions options,
@@ -1465,6 +1517,7 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
                 }
 
                 var connectResp = BoundedMessageFramer.DeserializePayload<ConnectResponsePayload>(respEnvelope);
+                awaitingApproval = false;
                 if (!connectResp.Approved || string.IsNullOrEmpty(connectResp.SessionId) || string.IsNullOrEmpty(connectResp.ResumeToken))
                 {
                     await DisposePairAsync(tcpClient, sslStream).ConfigureAwait(false);
@@ -1482,7 +1535,8 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
                             : connectResp.SafeMessage);
                 }
 
-                // Confirm encrypted liveness back to server before collecting/sending overview.
+                // Confirm encrypted liveness back to server and await final ConnectReady(sessionId)
+                // after server commit, session registration, and verification before collecting overview.
                 var confirmEnvelope = BoundedMessageFramer.CreateEnvelope(
                     ProtocolMessageType.ConnectConfirm,
                     new ConnectConfirmPayload(connectResp.SessionId));
@@ -1490,23 +1544,149 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
                     .WriteEnvelopeAsync(sslStream, confirmEnvelope, Options.IoTimeout, attemptCts.Token)
                     .ConfigureAwait(false);
 
-                _tcpClient = tcpClient;
-                _sslStream = sslStream;
-                _sessionId = connectResp.SessionId;
-                _resumeToken = connectResp.ResumeToken;
-                _sessionExpiresAtUtc = connectResp.SessionExpiresAtUtc;
-                _allowReconnect = true;
-                _sessionCts = new CancellationTokenSource();
+                var readyEnvelope = await BoundedMessageFramer
+                    .ReadEnvelopeAsync(sslStream, Options.IoTimeout, attemptCts.Token)
+                    .ConfigureAwait(false);
+
+                if (readyEnvelope is null)
+                {
+                    await DisposePairAsync(tcpClient, sslStream).ConfigureAwait(false);
+                    UpdateState(SessionState.Disconnected, "Status.Disconnected");
+                    return new SessionAuthResult(
+                        Succeeded: false,
+                        SessionId: null,
+                        ResumeToken: null,
+                        SessionExpiresAtUtc: null,
+                        ErrorCategory: SafeErrorCategory.ProtocolViolation,
+                        SafeMessage: SessionManager.GenericAuthFailureMessage);
+                }
+
+                if (readyEnvelope.Type == ProtocolMessageType.ErrorNotice)
+                {
+                    var err = BoundedMessageFramer.DeserializePayload<ErrorNoticePayload>(readyEnvelope);
+                    await DisposePairAsync(tcpClient, sslStream).ConfigureAwait(false);
+                    UpdateState(SessionState.Disconnected, "Status.Disconnected");
+                    return new SessionAuthResult(
+                        Succeeded: false,
+                        SessionId: null,
+                        ResumeToken: null,
+                        SessionExpiresAtUtc: null,
+                        ErrorCategory: err.ErrorCategory == SafeErrorCategory.None
+                            ? SafeErrorCategory.ProtocolViolation
+                            : err.ErrorCategory,
+                        SafeMessage: string.IsNullOrWhiteSpace(err.SafeMessage)
+                            ? SessionManager.GenericAuthFailureMessage
+                            : err.SafeMessage);
+                }
+
+                if (readyEnvelope.Type == ProtocolMessageType.EndSessionNotice)
+                {
+                    _ = BoundedMessageFramer.DeserializePayload<EndSessionPayload>(readyEnvelope);
+                    await DisposePairAsync(tcpClient, sslStream).ConfigureAwait(false);
+                    UpdateState(SessionState.Disconnected, "Status.Disconnected");
+                    return new SessionAuthResult(
+                        Succeeded: false,
+                        SessionId: null,
+                        ResumeToken: null,
+                        SessionExpiresAtUtc: null,
+                        ErrorCategory: SafeErrorCategory.SessionEnded,
+                        SafeMessage: SessionManager.GenericAuthFailureMessage);
+                }
+
+                if (readyEnvelope.Type != ProtocolMessageType.ConnectReady)
+                {
+                    await DisposePairAsync(tcpClient, sslStream).ConfigureAwait(false);
+                    UpdateState(SessionState.Disconnected, "Status.Disconnected");
+                    return new SessionAuthResult(
+                        Succeeded: false,
+                        SessionId: null,
+                        ResumeToken: null,
+                        SessionExpiresAtUtc: null,
+                        ErrorCategory: SafeErrorCategory.ProtocolViolation,
+                        SafeMessage: SessionManager.GenericAuthFailureMessage);
+                }
+
+                var readyPayload = BoundedMessageFramer.DeserializePayload<ConnectReadyPayload>(readyEnvelope);
+                if (!string.Equals(readyPayload.SessionId, connectResp.SessionId, StringComparison.Ordinal))
+                {
+                    await DisposePairAsync(tcpClient, sslStream).ConfigureAwait(false);
+                    UpdateState(SessionState.Disconnected, "Status.Disconnected");
+                    return new SessionAuthResult(
+                        Succeeded: false,
+                        SessionId: null,
+                        ResumeToken: null,
+                        SessionExpiresAtUtc: null,
+                        ErrorCategory: SafeErrorCategory.ProtocolViolation,
+                        SafeMessage: SessionManager.GenericAuthFailureMessage);
+                }
+
+                var sessionCts = new CancellationTokenSource();
+                var sessionToken = sessionCts.Token;
+                var initialAckGate = new InitialAckGate(attemptCts.Token, sessionToken);
+
+                lock (_sessionSync)
+                {
+                    _tcpClient = tcpClient;
+                    _sslStream = sslStream;
+                    _sessionId = connectResp.SessionId;
+                    _resumeToken = connectResp.ResumeToken;
+                    _sessionExpiresAtUtc = connectResp.SessionExpiresAtUtc;
+                    _allowReconnect = false;
+                    _sessionCts = sessionCts;
+                    _activeSessionToken = sessionToken;
+                    _activeTransportExited = false;
+                }
 
                 UpdateState(SessionState.Connected, "Status.SharingOverview");
 
-                _receiveLoopTask = Task.Run(() => ReceiveLoopAsync(sslStream, _sessionCts.Token));
+                _receiveLoopTask = Task.Run(() => ReceiveLoopAsync(sslStream, sessionToken, initialAckGate));
 
-                var initialAccepted = await CollectAndSendOverviewAsync(0, _sessionCts.Token).ConfigureAwait(false);
-                if (!initialAccepted)
+                using var initialUploadCts = CancellationTokenSource.CreateLinkedTokenSource(attemptCts.Token, sessionToken);
+                var initialAccepted = await CollectAndSendOverviewAsync(0, initialUploadCts.Token, sessionToken).ConfigureAwait(false);
+
+                // Linearize final connect commit against CancelPendingConnect inside _sessionSync
+                // by atomically claiming _connectAttemptCts; once committed, post-success EOF no
+                // longer depends on attemptCts.
+                bool cancelled;
+                bool committed;
+                string? returnedSessionId = null;
+                DateTimeOffset? returnedExpiry = null;
+
+                lock (_sessionSync)
                 {
-                    await CloseActiveTransportAsync().ConfigureAwait(false);
-                    ClearSessionSecrets();
+                    var claimedAttempt = ReferenceEquals(
+                        Interlocked.CompareExchange(ref _connectAttemptCts, null, attemptCts),
+                        attemptCts);
+                    cancelled = !claimedAttempt || attemptCts.IsCancellationRequested || sessionToken.IsCancellationRequested;
+                    committed = !cancelled && initialAccepted;
+                    if (committed)
+                    {
+                        initialAckGate.MarkCommitted();
+                        returnedSessionId = _sessionId;
+                        returnedExpiry = _sessionExpiresAtUtc;
+                    }
+                    else
+                    {
+                        initialAckGate.MarkEnded();
+                    }
+                }
+
+                if (cancelled)
+                {
+                    await CleanupFailedConnectAttemptAsync(tcpClient, sslStream).ConfigureAwait(false);
+                    UpdateState(SessionState.Disconnected, "Status.Disconnected");
+                    return new SessionAuthResult(
+                        Succeeded: false,
+                        SessionId: null,
+                        ResumeToken: null,
+                        SessionExpiresAtUtc: null,
+                        ErrorCategory: SafeErrorCategory.ApprovalCancelled,
+                        SafeMessage: "Connection cancelled.");
+                }
+
+                if (!committed)
+                {
+                    await CleanupFailedConnectAttemptAsync(tcpClient, sslStream).ConfigureAwait(false);
                     UpdateState(SessionState.Disconnected, "Status.Disconnected");
                     return new SessionAuthResult(
                         Succeeded: false,
@@ -1517,17 +1697,20 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
                         SafeMessage: "Initial overview upload failed.");
                 }
 
+                // _allowReconnect is opened synchronously by ReceiveLoopAsync upon receiving the matching
+                // accepted seq=0 OverviewAck (before notifying the awaiter). Never re-open it here so a
+                // subsequent EndSessionNotice or disconnect cannot be resurrected.
                 return new SessionAuthResult(
                     Succeeded: true,
-                    SessionId: _sessionId,
+                    SessionId: returnedSessionId ?? connectResp.SessionId,
                     ResumeToken: null,
-                    SessionExpiresAtUtc: _sessionExpiresAtUtc,
+                    SessionExpiresAtUtc: returnedExpiry ?? connectResp.SessionExpiresAtUtc,
                     ErrorCategory: SafeErrorCategory.None,
                     SafeMessage: string.Empty);
             }
             catch (OperationCanceledException)
             {
-                await DisposePairAsync(tcpClient, sslStream).ConfigureAwait(false);
+                await CleanupFailedConnectAttemptAsync(tcpClient, sslStream).ConfigureAwait(false);
                 UpdateState(SessionState.Disconnected, "Status.Disconnected");
                 return new SessionAuthResult(
                     Succeeded: false,
@@ -1539,7 +1722,7 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
             }
             catch (ProtocolException ex)
             {
-                await DisposePairAsync(tcpClient, sslStream).ConfigureAwait(false);
+                await CleanupFailedConnectAttemptAsync(tcpClient, sslStream).ConfigureAwait(false);
                 UpdateState(SessionState.Disconnected, "Status.Disconnected");
                 var category = awaitingApproval && ex.ErrorCategory == SafeErrorCategory.Timeout
                     ? SafeErrorCategory.ApprovalTimedOut
@@ -1556,7 +1739,7 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
             }
             catch
             {
-                await DisposePairAsync(tcpClient, sslStream).ConfigureAwait(false);
+                await CleanupFailedConnectAttemptAsync(tcpClient, sslStream).ConfigureAwait(false);
                 UpdateState(SessionState.Disconnected, "Status.Disconnected");
                 return new SessionAuthResult(
                     Succeeded: false,
@@ -1661,14 +1844,22 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
                             : resp.SafeMessage);
                 }
 
-                _tcpClient = tcpClient;
-                _sslStream = sslStream;
-                _resumeToken = resp.RotatedResumeToken;
-                _sessionExpiresAtUtc = resp.SessionExpiresAtUtc;
-                _sessionCts = new CancellationTokenSource();
+                var sessionCts = new CancellationTokenSource();
+                var sessionToken = sessionCts.Token;
+
+                lock (_sessionSync)
+                {
+                    _tcpClient = tcpClient;
+                    _sslStream = sslStream;
+                    _resumeToken = resp.RotatedResumeToken;
+                    _sessionExpiresAtUtc = resp.SessionExpiresAtUtc;
+                    _sessionCts = sessionCts;
+                    _activeSessionToken = sessionToken;
+                    _activeTransportExited = false;
+                }
 
                 UpdateState(SessionState.Connected, "Status.SharingOverview");
-                _receiveLoopTask = Task.Run(() => ReceiveLoopAsync(sslStream, _sessionCts.Token));
+                _receiveLoopTask = Task.Run(() => ReceiveLoopAsync(sslStream, sessionToken, initialAckGate: null));
 
                 return new SessionAuthResult(
                     Succeeded: true,
@@ -1699,7 +1890,7 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
 
     public void CancelPendingConnect()
     {
-        var attempt = Volatile.Read(ref _connectAttemptCts);
+        var attempt = Interlocked.Exchange(ref _connectAttemptCts, null);
         if (attempt is not null)
         {
             try
@@ -1714,9 +1905,13 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
 
     public async Task DisconnectAsync(CancellationToken cancellationToken = default)
     {
-        _allowReconnect = false;
+        lock (_sessionSync)
+        {
+            _allowReconnect = false;
+            ClearSessionSecrets();
+        }
+
         CancelPendingConnect();
-        ClearSessionSecrets();
 
         var ctsToCancel = _sessionCts;
         if (ctsToCancel is not null)
@@ -1802,7 +1997,18 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
         }
 
         // Phase 2: mTLS handshake with strict pin verification; first-time human verification uses FirstTimeConfirmationTimeout.
-        var isAlreadyPinned = Options.PinStore.GetPinnedFingerprint(Options.TargetHost, Options.Port) is not null;
+        bool isAlreadyPinned;
+        try
+        {
+            isAlreadyPinned = Options.PinStore.GetPinnedFingerprint(Options.TargetHost, Options.Port) is not null;
+        }
+        catch
+        {
+            tcpClient.Dispose();
+            return (null, null, new SessionAuthResult(
+                false, null, null, null, SafeErrorCategory.CertificateValidationFailed, "Server fingerprint pin store could not be read."));
+        }
+
         var handshakeTimeout = isAlreadyPinned ? Options.ConnectTimeout : Options.FirstTimeConfirmationTimeout;
         var pinFailureCategory = SafeErrorCategory.CertificateValidationFailed;
         var pinFailureMessage = "Server certificate validation failed.";
@@ -1878,6 +2084,12 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
                 Options.PinStore.SavePin(Options.TargetHost, Options.Port, serverFp);
                 return true;
             }
+            catch (ServerFingerprintPinConflictException)
+            {
+                pinFailureCategory = SafeErrorCategory.ServerFingerprintMismatch;
+                pinFailureMessage = "Server identity fingerprint changed. Connection blocked.";
+                return false;
+            }
             catch
             {
                 pinFailureCategory = SafeErrorCategory.CertificateValidationFailed;
@@ -1933,7 +2145,7 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
         }
     }
 
-    private async Task ReceiveLoopAsync(SslStream sslStream, CancellationToken sessionCt)
+    private async Task ReceiveLoopAsync(SslStream sslStream, CancellationToken sessionCt, InitialAckGate? initialAckGate)
     {
         var serverEndedSession = false;
 
@@ -1957,6 +2169,19 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
                     var ack = BoundedMessageFramer.DeserializePayload<OverviewAckPayload>(envelope);
                     if (_ackWaiters.TryRemove(ack.RefreshSequence, out var tcs))
                     {
+                        if (ack.RefreshSequence == 0 && ack.Accepted && initialAckGate is not null)
+                        {
+                            lock (_sessionSync)
+                            {
+                                if (!serverEndedSession
+                                    && _activeSessionToken == sessionCt
+                                    && initialAckGate.TryOpenReconnect())
+                                {
+                                    _allowReconnect = true;
+                                }
+                            }
+                        }
+
                         tcs.TrySetResult(ack.Accepted);
                     }
                 }
@@ -1967,7 +2192,7 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
                     {
                         try
                         {
-                            await CollectAndSendOverviewAsync(req.RefreshSequence, sessionCt).ConfigureAwait(false);
+                            await CollectAndSendOverviewAsync(req.RefreshSequence, sessionCt, sessionCt).ConfigureAwait(false);
                         }
                         catch
                         {
@@ -1977,9 +2202,20 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
                 else if (envelope.Type == ProtocolMessageType.EndSessionNotice)
                 {
                     serverEndedSession = true;
-                    _allowReconnect = false;
-                    ClearSessionSecrets();
-                    UpdateState(SessionState.Ended, "Status.Disconnected");
+                    lock (_sessionSync)
+                    {
+                        initialAckGate?.MarkEnded();
+                        if (_activeSessionToken == sessionCt)
+                        {
+                            _activeTransportExited = true;
+                        }
+
+                        _allowReconnect = false;
+                        ClearSessionSecrets();
+                        EnqueueStateChangeLocked(SessionState.Ended, "Status.Disconnected");
+                    }
+
+                    DrainStateNotifications();
                     break;
                 }
             }
@@ -1993,24 +2229,56 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
         finally
         {
             FailAllAckWaiters();
-            if (!serverEndedSession && !sessionCt.IsCancellationRequested && CanAttemptResume)
+            var emitTemporarilyOffline = false;
+            lock (_sessionSync)
             {
-                UpdateState(SessionState.TemporarilyOffline, "Status.TemporarilyOffline");
+                if (_activeSessionToken == sessionCt)
+                {
+                    _activeTransportExited = true;
+                    if (!serverEndedSession
+                        && !sessionCt.IsCancellationRequested
+                        && (initialAckGate is null || initialAckGate.AllowsOfflineTransition)
+                        && CanAttemptResume)
+                    {
+                        EnqueueStateChangeLocked(SessionState.TemporarilyOffline, "Status.TemporarilyOffline");
+                        emitTemporarilyOffline = true;
+                    }
+                }
+            }
+
+            if (emitTemporarilyOffline)
+            {
+                DrainStateNotifications();
             }
         }
     }
 
-    private async Task<bool> CollectAndSendOverviewAsync(long refreshSequence, CancellationToken sessionCt)
+    private async Task<bool> CollectAndSendOverviewAsync(
+        long refreshSequence,
+        CancellationToken operationCt,
+        CancellationToken? expectedSessionToken = null)
     {
-        var stream = _sslStream;
-        if (stream is null || sessionCt.IsCancellationRequested)
+        operationCt.ThrowIfCancellationRequested();
+
+        SslStream? stream;
+        lock (_sessionSync)
         {
-            return false;
+            stream = _sslStream;
+            if (stream is null
+                || _activeTransportExited
+                || _state != SessionState.Connected
+                || (expectedSessionToken is not null && _activeSessionToken != expectedSessionToken.Value))
+            {
+                return false;
+            }
+
+            EnqueueStateChangeLocked(SessionState.Connected, "Status.CollectingOverview");
         }
 
-        UpdateState(SessionState.Connected, "Status.CollectingOverview");
-        var overview = await OverviewCollector.CollectAsync(ClientKeyId, sessionCt).ConfigureAwait(false);
-        sessionCt.ThrowIfCancellationRequested();
+        DrainStateNotifications();
+
+        var overview = await OverviewCollector.CollectAsync(ClientKeyId, operationCt).ConfigureAwait(false);
+        operationCt.ThrowIfCancellationRequested();
 
         var ackTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         _ackWaiters[refreshSequence] = ackTcs;
@@ -2021,24 +2289,54 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
                 ProtocolMessageType.OverviewSnapshot,
                 new OverviewSnapshotPayload(refreshSequence, overview));
 
-            await WriteEnvelopeLockedAsync(stream, envelope, Options.IoTimeout, sessionCt).ConfigureAwait(false);
+            await WriteEnvelopeLockedAsync(stream, envelope, Options.IoTimeout, operationCt).ConfigureAwait(false);
 
-            using var ackTimeout = CancellationTokenSource.CreateLinkedTokenSource(sessionCt);
+            using var ackTimeout = CancellationTokenSource.CreateLinkedTokenSource(operationCt);
             ackTimeout.CancelAfter(Options.IoTimeout);
             var accepted = await ackTcs.Task.WaitAsync(ackTimeout.Token).ConfigureAwait(false);
 
-            if (!sessionCt.IsCancellationRequested && _state == SessionState.Connected)
+            var emitSharing = false;
+            lock (_sessionSync)
             {
-                UpdateState(SessionState.Connected, "Status.SharingOverview");
+                if (!operationCt.IsCancellationRequested
+                    && !_activeTransportExited
+                    && _state == SessionState.Connected
+                    && (expectedSessionToken is null || _activeSessionToken == expectedSessionToken.Value))
+                {
+                    EnqueueStateChangeLocked(SessionState.Connected, "Status.SharingOverview");
+                    emitSharing = true;
+                }
+            }
+
+            if (emitSharing)
+            {
+                DrainStateNotifications();
             }
 
             return accepted;
+        }
+        catch (OperationCanceledException) when (operationCt.IsCancellationRequested)
+        {
+            _ackWaiters.TryRemove(refreshSequence, out _);
+            throw;
         }
         catch
         {
             _ackWaiters.TryRemove(refreshSequence, out _);
             return false;
         }
+    }
+
+    private async Task CleanupFailedConnectAttemptAsync(TcpClient tcpClient, SslStream sslStream)
+    {
+        lock (_sessionSync)
+        {
+            _allowReconnect = false;
+            ClearSessionSecrets();
+        }
+
+        await CloseActiveTransportAsync().ConfigureAwait(false);
+        await DisposePairAsync(tcpClient, sslStream).ConfigureAwait(false);
     }
 
     private async Task WriteEnvelopeLockedAsync(
@@ -2129,9 +2427,120 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
 
     private void UpdateState(SessionState state, string taskKey)
     {
+        lock (_sessionSync)
+        {
+            EnqueueStateChangeLocked(state, taskKey);
+        }
+
+        DrainStateNotifications();
+    }
+
+    private void EnqueueStateChangeLocked(SessionState state, string taskKey)
+    {
         _state = state;
         _currentTaskKey = taskKey;
-        StateChanged?.Invoke(state, taskKey);
+        _stateNotifications.Enqueue((state, taskKey));
+    }
+
+    private void DrainStateNotifications()
+    {
+        lock (_sessionSync)
+        {
+            if (_isDispatchingStateNotifications)
+            {
+                return;
+            }
+
+            _isDispatchingStateNotifications = true;
+        }
+
+        // Release dispatch ownership exactly once under _sessionSync when the queue is observed empty,
+        // avoiding any duplicate reset that could clear a subsequent dispatcher's ownership.
+        while (true)
+        {
+            (SessionState State, string TaskKey) next;
+            lock (_sessionSync)
+            {
+                if (_stateNotifications.Count == 0)
+                {
+                    _isDispatchingStateNotifications = false;
+                    return;
+                }
+
+                next = _stateNotifications.Dequeue();
+            }
+
+            var handler = StateChanged;
+            if (handler is null)
+            {
+                continue;
+            }
+
+            foreach (var del in handler.GetInvocationList())
+            {
+                try
+                {
+                    ((Action<SessionState, string>)del)(next.State, next.TaskKey);
+                }
+                catch
+                {
+                }
+            }
+        }
+    }
+
+    private sealed class InitialAckGate
+    {
+        private const int StatePending = 0;
+        private const int StateReconnectOpened = 1;
+        private const int StateCommitted = 2;
+        private const int StateEnded = 3;
+
+        private readonly CancellationToken _attemptCt;
+        private readonly CancellationToken _sessionCt;
+        private int _state;
+
+        public InitialAckGate(CancellationToken attemptCt, CancellationToken sessionCt)
+        {
+            _attemptCt = attemptCt;
+            _sessionCt = sessionCt;
+        }
+
+        public bool AllowsOfflineTransition
+        {
+            get
+            {
+                var current = Volatile.Read(ref _state);
+                if (current == StateCommitted)
+                {
+                    return true;
+                }
+
+                if (current == StateEnded)
+                {
+                    return false;
+                }
+
+                return !_attemptCt.IsCancellationRequested;
+            }
+        }
+
+        public bool TryOpenReconnect()
+        {
+            if (_attemptCt.IsCancellationRequested || _sessionCt.IsCancellationRequested)
+            {
+                return false;
+            }
+
+            return Interlocked.CompareExchange(ref _state, StateReconnectOpened, StatePending) == StatePending;
+        }
+
+        public void MarkCommitted()
+        {
+            Interlocked.CompareExchange(ref _state, StateCommitted, StateReconnectOpened);
+        }
+
+        public void MarkEnded() => Interlocked.Exchange(ref _state, StateEnded);
     }
 
     private static async Task DisposePairAsync(TcpClient? tcp, SslStream? ssl)

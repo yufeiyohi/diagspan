@@ -1,7 +1,20 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net;
 using System.Text.Json;
 
 namespace DiagSpan.Core.Security;
+
+public sealed class ServerFingerprintPinConflictException : InvalidOperationException
+{
+    public ServerFingerprintPinConflictException(string endpointKey)
+        : base($"A different server fingerprint is already pinned for '{endpointKey}'. Explicit reset is required before saving a new fingerprint.")
+    {
+        EndpointKey = endpointKey;
+    }
+
+    public string EndpointKey { get; }
+}
 
 public sealed record ServerFingerprintChallenge(
     string Host,
@@ -120,33 +133,58 @@ public sealed class InMemoryServerFingerprintPinStore : IServerFingerprintPinSto
 
 public sealed class FileServerFingerprintPinStore : IServerFingerprintPinStore
 {
+    public static readonly TimeSpan DefaultLockTimeout = TimeSpan.FromSeconds(5);
+
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> ProcessLocks = new(StringComparer.Ordinal);
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,
+        AllowDuplicateProperties = false,
     };
 
-    private readonly object _sync = new();
     private readonly string _filePath;
-    private Dictionary<string, string> _pins;
+    private readonly string _lockFilePath;
+    private readonly SemaphoreSlim _processLock;
+    private readonly TimeSpan _lockTimeout;
 
     public FileServerFingerprintPinStore(string filePath)
+        : this(filePath, DefaultLockTimeout)
+    {
+    }
+
+    public FileServerFingerprintPinStore(string filePath, TimeSpan lockTimeout)
     {
         if (string.IsNullOrWhiteSpace(filePath))
         {
             throw new ArgumentException("File path is required.", nameof(filePath));
         }
 
-        _filePath = filePath;
-        _pins = LoadFromDiskStrict(filePath);
+        if (lockTimeout <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(lockTimeout), "Lock timeout must be positive.");
+        }
+
+        _filePath = Path.GetFullPath(filePath);
+        _lockFilePath = $"{_filePath}.lock";
+        _lockTimeout = lockTimeout;
+
+        var lockKey = OperatingSystem.IsWindows()
+            ? _lockFilePath.ToUpperInvariant()
+            : _lockFilePath;
+        _processLock = ProcessLocks.GetOrAdd(lockKey, static _ => new SemaphoreSlim(1, 1));
+
+        // Fail fast on construction if the existing store file is already corrupted or unreadable.
+        _ = ExecuteWithFileLock(() => LoadFromDiskStrict(_filePath));
     }
 
     public string? GetPinnedFingerprint(string host, int port)
     {
         var key = EndpointPinKey.Normalize(host, port);
-        lock (_sync)
+        return ExecuteWithFileLock(() =>
         {
-            return _pins.TryGetValue(key, out var fp) ? fp : null;
-        }
+            var currentPins = LoadFromDiskStrict(_filePath);
+            return currentPins.TryGetValue(key, out var fp) ? fp : null;
+        });
     }
 
     public void SavePin(string host, int port, string spkiSha256Hex)
@@ -159,47 +197,141 @@ public sealed class FileServerFingerprintPinStore : IServerFingerprintPinStore
         var key = EndpointPinKey.Normalize(host, port);
         var normalizedFp = spkiSha256Hex.Trim().ToLowerInvariant();
 
-        lock (_sync)
+        ExecuteWithFileLock(() =>
         {
-            var nextPins = new Dictionary<string, string>(_pins, StringComparer.Ordinal)
+            var currentPins = LoadFromDiskStrict(_filePath);
+            if (currentPins.TryGetValue(key, out var existingFp))
             {
-                [key] = normalizedFp,
-            };
+                if (string.Equals(existingFp, normalizedFp, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
 
-            PersistAtomicLocked(nextPins);
-            _pins = nextPins;
-        }
+                throw new ServerFingerprintPinConflictException(key);
+            }
+
+            currentPins[key] = normalizedFp;
+            PersistAtomicLocked(currentPins);
+            return true;
+        });
     }
 
     public bool ResetPin(string host, int port)
     {
         var key = EndpointPinKey.Normalize(host, port);
-        lock (_sync)
+        return ExecuteWithFileLock(() =>
         {
-            if (!_pins.ContainsKey(key))
+            var currentPins = LoadFromDiskStrict(_filePath);
+            if (!currentPins.Remove(key))
             {
                 return false;
             }
 
-            var nextPins = new Dictionary<string, string>(_pins, StringComparer.Ordinal);
-            nextPins.Remove(key);
-
-            PersistAtomicLocked(nextPins);
-            _pins = nextPins;
+            PersistAtomicLocked(currentPins);
             return true;
-        }
+        });
     }
 
     public IReadOnlyDictionary<string, string> GetAllPins()
     {
-        lock (_sync)
+        return ExecuteWithFileLock(() => LoadFromDiskStrict(_filePath));
+    }
+
+    private T ExecuteWithFileLock<T>(Func<T> action)
+    {
+        var startTimestamp = Stopwatch.GetTimestamp();
+        if (!_processLock.Wait(_lockTimeout))
         {
-            return new Dictionary<string, string>(_pins, StringComparer.Ordinal);
+            throw new TimeoutException("Timed out waiting for server fingerprint pin store lock.");
         }
+
+        try
+        {
+            if (Directory.Exists(_filePath))
+            {
+                throw new IOException("Server fingerprint pin store path is a directory.");
+            }
+
+            if (Directory.Exists(_lockFilePath))
+            {
+                throw new IOException("Server fingerprint pin store lock path is a directory.");
+            }
+
+            var parentDir = Path.GetDirectoryName(_filePath);
+            if (!string.IsNullOrEmpty(parentDir))
+            {
+                Directory.CreateDirectory(parentDir);
+            }
+
+            // Use a stable companion .lock file opened exclusively with FileShare.None (never deleted)
+            // so mutual exclusion spans processes and parallel Windows login sessions for the same account.
+            using var lockStream = AcquireExclusiveLockFile(startTimestamp);
+            return action();
+        }
+        finally
+        {
+            _processLock.Release();
+        }
+    }
+
+    private FileStream AcquireExclusiveLockFile(long startTimestamp)
+    {
+        while (true)
+        {
+            try
+            {
+                return new FileStream(
+                    _lockFilePath,
+                    FileMode.OpenOrCreate,
+                    FileAccess.ReadWrite,
+                    FileShare.None);
+            }
+            catch (IOException ex) when (IsLockSharingConflict(ex))
+            {
+                var remaining = _lockTimeout - Stopwatch.GetElapsedTime(startTimestamp);
+                if (remaining <= TimeSpan.Zero)
+                {
+                    throw new TimeoutException("Timed out waiting for cross-process server fingerprint pin store lock.", ex);
+                }
+
+                var delayMs = (int)Math.Clamp(remaining.TotalMilliseconds, 1, 15);
+                Thread.Sleep(delayMs);
+            }
+        }
+    }
+
+    private static bool IsLockSharingConflict(IOException ex)
+    {
+        const int Win32SharingViolation = unchecked((int)0x80070020); // ERROR_SHARING_VIOLATION (32)
+        const int Win32LockViolation = unchecked((int)0x80070021);    // ERROR_LOCK_VIOLATION (33)
+
+        if (OperatingSystem.IsWindows())
+        {
+            return ex.HResult is Win32SharingViolation or Win32LockViolation;
+        }
+
+        if (OperatingSystem.IsLinux())
+        {
+            const int LinuxEAgain = 11; // EAGAIN / EWOULDBLOCK from flock(LOCK_EX | LOCK_NB)
+            return ex.HResult == LinuxEAgain;
+        }
+
+        if (OperatingSystem.IsMacOS() || OperatingSystem.IsFreeBSD())
+        {
+            const int BsdEAgain = 35; // EAGAIN / EWOULDBLOCK on macOS / FreeBSD
+            return ex.HResult == BsdEAgain;
+        }
+
+        return ex.HResult is Win32SharingViolation or Win32LockViolation;
     }
 
     private void PersistAtomicLocked(Dictionary<string, string> candidatePins)
     {
+        if (Directory.Exists(_filePath))
+        {
+            throw new IOException("Server fingerprint pin store path is a directory.");
+        }
+
         var dir = Path.GetDirectoryName(_filePath);
         if (!string.IsNullOrEmpty(dir))
         {
@@ -209,8 +341,13 @@ public sealed class FileServerFingerprintPinStore : IServerFingerprintPinStore
         var tempPath = $"{_filePath}.tmp.{Guid.NewGuid():N}";
         try
         {
-            var json = JsonSerializer.Serialize(candidatePins, JsonOptions);
-            File.WriteAllText(tempPath, json);
+            var jsonBytes = JsonSerializer.SerializeToUtf8Bytes(candidatePins, JsonOptions);
+            using (var fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(jsonBytes);
+                fs.Flush(flushToDisk: true);
+            }
+
             File.Move(tempPath, _filePath, overwrite: true);
         }
         catch
@@ -232,18 +369,31 @@ public sealed class FileServerFingerprintPinStore : IServerFingerprintPinStore
 
     private static Dictionary<string, string> LoadFromDiskStrict(string path)
     {
-        if (!File.Exists(path))
+        if (Directory.Exists(path))
+        {
+            throw new IOException("Server fingerprint pin store path is a directory.");
+        }
+
+        var parentDir = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(parentDir))
+        {
+            Directory.CreateDirectory(parentDir);
+        }
+
+        string rawJson;
+        try
+        {
+            rawJson = File.ReadAllText(path);
+        }
+        catch (FileNotFoundException)
         {
             return new Dictionary<string, string>(StringComparer.Ordinal);
         }
 
-        string rawJson;
-        rawJson = File.ReadAllText(path);
-
         Dictionary<string, string>? loaded;
         try
         {
-            loaded = JsonSerializer.Deserialize<Dictionary<string, string>>(rawJson);
+            loaded = JsonSerializer.Deserialize<Dictionary<string, string>>(rawJson, JsonOptions);
         }
         catch (JsonException ex)
         {
@@ -263,7 +413,15 @@ public sealed class FileServerFingerprintPinStore : IServerFingerprintPinStore
                 throw new InvalidDataException("Server fingerprint pin store contains invalid entries.");
             }
 
-            validated[k.Trim()] = v.Trim().ToLowerInvariant();
+            var trimmedKey = k.Trim();
+            var normalizedVal = v.Trim().ToLowerInvariant();
+            if (validated.TryGetValue(trimmedKey, out var existingVal)
+                && !string.Equals(existingVal, normalizedVal, StringComparison.Ordinal))
+            {
+                throw new InvalidDataException("Server fingerprint pin store contains conflicting duplicate entries.");
+            }
+
+            validated[trimmedKey] = normalizedVal;
         }
 
         return validated;
