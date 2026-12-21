@@ -164,14 +164,19 @@ public sealed class DiagnosticsCollectionTests
     }
 
     [Fact]
-    public async Task BoundedDiagnosticsCollector_EnforcesSectionTimeoutAndConcurrencyLimit()
+    public async Task BoundedDiagnosticsCollector_EnforcesConcurrencyLimit()
     {
         var active = 0;
         var maxObservedConcurrency = 0;
+        var cpuCalls = 0;
+        var firstCpuEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstCpu = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
         var dataSource = new SyntheticDiagnosticsDataSource
         {
             CpuHandler = async (_, ct) =>
             {
+                var callNumber = Interlocked.Increment(ref cpuCalls);
                 var current = Interlocked.Increment(ref active);
                 try
                 {
@@ -182,7 +187,12 @@ public sealed class DiagnosticsCollectionTests
                     }
                     while (current > prev && Interlocked.CompareExchange(ref maxObservedConcurrency, current, prev) != prev);
 
-                    await Task.Delay(TimeSpan.FromMilliseconds(80), ct);
+                    if (callNumber == 1)
+                    {
+                        firstCpuEntered.TrySetResult();
+                        await releaseFirstCpu.Task.WaitAsync(ct);
+                    }
+
                     return OverviewField<CpuUsageSummary?>.FromValue(new CpuUsageSummary(25.0, 80));
                 }
                 finally
@@ -190,35 +200,104 @@ public sealed class DiagnosticsCollectionTests
                     Interlocked.Decrement(ref active);
                 }
             },
+        };
+
+        var options = new DiagnosticsCollectionOptions
+        {
+            SectionTimeout = TimeSpan.FromSeconds(5),
+            OverallTimeout = TimeSpan.FromSeconds(10),
+            MaxConcurrentCollections = 1,
+        };
+
+        using var collector = new BoundedDiagnosticsCollector(dataSource, options);
+        using var testCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        try
+        {
+            var t1 = collector.CollectAsync(testCts.Token);
+            await firstCpuEntered.Task.WaitAsync(testCts.Token);
+
+            var t2 = collector.CollectAsync(testCts.Token);
+
+            Assert.Equal(1, Volatile.Read(ref cpuCalls));
+            Assert.Equal(1, Volatile.Read(ref active));
+            Assert.Equal(1, Volatile.Read(ref maxObservedConcurrency));
+            Assert.False(t2.IsCompleted);
+
+            releaseFirstCpu.TrySetResult();
+
+            var results = await Task.WhenAll(t1, t2).WaitAsync(testCts.Token);
+
+            Assert.Equal(1, Volatile.Read(ref maxObservedConcurrency));
+            Assert.Equal(2, Volatile.Read(ref cpuCalls));
+            Assert.Equal(0, Volatile.Read(ref active));
+            foreach (var summary in results)
+            {
+                Assert.True(summary.CpuUsage.IsAvailable);
+                Assert.Equal(25.0, summary.CpuUsage.Value!.UsagePercent);
+                Assert.True(summary.PhysicalMemory.IsAvailable);
+                Assert.True(summary.Services.IsAvailable);
+                Assert.True(summary.NetworkInterfaces.IsAvailable);
+                Assert.True(summary.ApplicationEvents.IsAvailable);
+            }
+        }
+        finally
+        {
+            releaseFirstCpu.TrySetResult();
+        }
+    }
+
+    [Fact]
+    public async Task BoundedDiagnosticsCollector_EnforcesAsyncSectionTimeoutWithoutExhaustingOverallBudget()
+    {
+        var servicesEntered = 0;
+        var servicesCancelled = 0;
+        var servicesCancelledTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var dataSource = new SyntheticDiagnosticsDataSource
+        {
             ServicesHandler = async ct =>
             {
-                await Task.Delay(TimeSpan.FromSeconds(5), ct);
-                return OverviewField<ServiceSummary?>.FromValue(new ServiceSummary(10, 5, 5, 0));
+                Interlocked.Increment(ref servicesEntered);
+                try
+                {
+                    await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+                    return OverviewField<ServiceSummary?>.FromValue(new ServiceSummary(10, 5, 5, 0));
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    Interlocked.Increment(ref servicesCancelled);
+                    servicesCancelledTcs.TrySetResult();
+                    throw;
+                }
             },
         };
 
         var options = new DiagnosticsCollectionOptions
         {
-            SectionTimeout = TimeSpan.FromMilliseconds(150),
-            OverallTimeout = TimeSpan.FromSeconds(3),
+            SectionTimeout = TimeSpan.FromMilliseconds(200),
+            OverallTimeout = TimeSpan.FromSeconds(5),
             MaxConcurrentCollections = 1,
         };
 
         using var collector = new BoundedDiagnosticsCollector(dataSource, options);
+        using var testCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
 
-        var t1 = collector.CollectAsync(CancellationToken.None);
-        var t2 = collector.CollectAsync(CancellationToken.None);
-        var results = await Task.WhenAll(t1, t2);
+        var summary = await collector.CollectAsync(testCts.Token).WaitAsync(testCts.Token);
+        await servicesCancelledTcs.Task.WaitAsync(testCts.Token);
 
-        Assert.Equal(1, maxObservedConcurrency);
-        foreach (var summary in results)
-        {
-            Assert.True(summary.CpuUsage.IsAvailable);
-            Assert.False(summary.Services.IsAvailable);
-            Assert.Null(summary.Services.Value);
-            Assert.Equal(FieldAvailabilityStatus.TimedOut, summary.Services.Status);
-            Assert.True(summary.NetworkInterfaces.IsAvailable);
-        }
+        Assert.False(testCts.IsCancellationRequested);
+        Assert.Equal(1, Volatile.Read(ref servicesEntered));
+        Assert.Equal(1, Volatile.Read(ref servicesCancelled));
+
+        Assert.True(summary.CpuUsage.IsAvailable);
+        Assert.False(summary.Services.IsAvailable);
+        Assert.Null(summary.Services.Value);
+        Assert.Equal(FieldAvailabilityStatus.TimedOut, summary.Services.Status);
+        Assert.Equal("Diagnostics.ServicesTimedOut", summary.Services.SafeReasonCode);
+        Assert.True(summary.NetworkInterfaces.IsAvailable);
+        Assert.True(summary.SystemEvents.IsAvailable);
+        Assert.True(summary.ApplicationEvents.IsAvailable);
     }
 
     [Fact]
