@@ -5,9 +5,9 @@
         Icon="pack://application:,,,/Assets/DiagSpan.Client.ico"
         Background="{DynamicResource AppBackgroundBrush}"
         Foreground="{DynamicResource TextPrimaryBrush}"
-        Width="580"
-        Height="660"
-        MinWidth="490"
+        Width="620"
+        Height="760"
+        MinWidth="500"
         MinHeight="560">
     <Grid Margin="14">
         <Grid.RowDefinitions>
@@ -51,9 +51,11 @@
             </StackPanel>
         </DockPanel>
 
-        <!-- Single-window top-to-bottom body -->
-        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
-            <StackPanel>
+        <!-- Single-window top-to-bottom scrollable body -->
+        <ScrollViewer Grid.Row="1"
+                      VerticalScrollBarVisibility="Auto"
+                      HorizontalScrollBarVisibility="Disabled">
+            <StackPanel Margin="0,0,4,0">
                 <!-- Connection Form (no pairing code) -->
                 <Border Background="{DynamicResource CardBackgroundBrush}"
                         BorderBrush="{DynamicResource BorderSubtleBrush}"
@@ -109,7 +111,7 @@
                     </StackPanel>
                 </Border>
 
-                <!-- Explicit Read-Only Scope Notice -->
+                <!-- Explicit Read-Only Scope & Optional Per-Connection Extended Diagnostics Notice -->
                 <Border Background="{DynamicResource CardBackgroundBrush}"
                         BorderBrush="{DynamicResource BorderSubtleBrush}"
                         BorderThickness="1"
@@ -123,6 +125,31 @@
                         <TextBlock Text="{DynamicResource SharingScopeSummary}"
                                    Foreground="{DynamicResource TextSecondaryBrush}"
                                    TextWrapping="Wrap" />
+
+                        <Border Height="1"
+                                Background="{DynamicResource BorderSubtleBrush}"
+                                Margin="0,10,0,10" />
+
+                        <CheckBox x:Name="EnableExtendedDiagnosticsCheckBox"
+                                  IsChecked="False"
+                                  Foreground="{DynamicResource TextPrimaryBrush}"
+                                  VerticalContentAlignment="Top">
+                            <TextBlock Text="{DynamicResource OptionEnableExtendedDiagnostics}"
+                                       FontWeight="SemiBold"
+                                       TextWrapping="Wrap" />
+                        </CheckBox>
+
+                        <TextBlock Text="{DynamicResource ExtendedDiagnosticsScopeDetails}"
+                                   Foreground="{DynamicResource TextSecondaryBrush}"
+                                   FontSize="12"
+                                   TextWrapping="Wrap"
+                                   Margin="22,6,0,0" />
+
+                        <TextBlock Text="{DynamicResource ExtendedDiagnosticsAiNotice}"
+                                   Foreground="{DynamicResource TextPrimaryBrush}"
+                                   FontSize="12"
+                                   TextWrapping="Wrap"
+                                   Margin="22,6,0,0" />
                     </StackPanel>
                 </Border>
 

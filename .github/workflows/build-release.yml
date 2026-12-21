@@ -42,11 +42,16 @@ jobs:
         run: |
           $props = ([xml](Get-Content -Raw Directory.Build.props)).Project.PropertyGroup
           $version = $props.Version
-          if ($version -notmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$' -or
-              $props.FileVersion -ne "$version.0" -or $props.AssemblyVersion -ne "$version.0" -or
-              $props.InformationalVersion -ne $version) { throw 'Inconsistent version metadata' }
+          if (-not ($version -cmatch '^((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))(?:-beta\.[1-9]\d*)?$')) {
+            throw 'Inconsistent version metadata'
+          }
+          $numericVersion = $Matches[1]
+          if ($props.FileVersion -cne "$numericVersion.0" -or
+              $props.AssemblyVersion -cne "$numericVersion.0" -or
+              $props.InformationalVersion -cne $version) { throw 'Inconsistent version metadata' }
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") { throw 'Tag does not match project' }
           "APP_VERSION=$version" >> $env:GITHUB_ENV
+          "APP_NUMERIC_VERSION=$numericVersion" >> $env:GITHUB_ENV
       - run: dotnet build DiagSpan.slnx -c Release --nologo
       - name: Run all core and TLS loopback tests
         shell: pwsh
@@ -59,12 +64,16 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path dist | Out-Null
+          $expectedFileVersion = "$env:APP_NUMERIC_VERSION.0"
+          $isPrerelease = $env:APP_VERSION -clike '*-beta.*'
+          $expectedProductPattern = "^$([regex]::Escape($env:APP_VERSION))(?:\+[0-9a-fA-F]+)?$"
           foreach ($role in 'Client', 'Server') {
             $project = "DiagSpan.$role"
             dotnet publish "src/$project/$project.csproj" -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=None -o "artifacts/$role"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $file = Get-Item "artifacts/$role/$project.exe"
-            if ($file.Length -le 0 -or $file.VersionInfo.FileVersion -ne "$env:APP_VERSION.0") { throw "Invalid $project output" }
+            if ($file.Length -le 0 -or $file.VersionInfo.FileVersion -cne $expectedFileVersion) { throw "Invalid $project output" }
+            if ($isPrerelease -and $file.VersionInfo.ProductVersion -cnotmatch $expectedProductPattern) { throw "Invalid $project product version" }
             Copy-Item $file.FullName dist/
             $hash = (Get-FileHash "dist/$project.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $project.exe" | Add-Content dist/SHA256SUMS.txt -Encoding ascii
@@ -97,8 +106,9 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          export LC_ALL=C
           tag="$GITHUB_REF_NAME"
-          [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-beta\.[1-9][0-9]*)?$ ]]
           [[ $(gh api "repos/$GH_REPO/commits/$tag" --jq .sha) == "$GITHUB_SHA" ]]
           tr -d '\r' < SHA256SUMS.txt | sha256sum --strict -c -
           files=(DiagSpan.Client.exe DiagSpan.Server.exe SHA256SUMS.txt)
@@ -112,10 +122,11 @@ jobs:
             exit 1
           fi
           preview=false
-          if [[ $tag == v0.* ]]; then preview=true; fi
+          if [[ $tag == v0.* || $tag == *-beta.* ]]; then preview=true; fi
+          release_body="Windows 11 x64 · self-contained, unsigned builds. Use only on authorized devices. Protocol v3 requires upgrading Server and Client together and uses automatic per-installation mTLS (no trusted TLS certificate required). Local read-only MCP (127.0.0.1) is off by default and requires explicit client opt-in plus per-run server session authorization. Back up server storage before migrating folders, and do not open a pre-migration database with an older Server build. Commit: $GITHUB_SHA"
           rid=$(gh api --method POST "$releases" -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" \
             -f name="DiagSpan $tag" -F draft=true -F prerelease="$preview" -F generate_release_notes=true \
-            -f body="Windows 11 x64 · self-contained, unsigned builds. Use only on authorized devices. The server requires a trusted TLS certificate. Commit: $GITHUB_SHA" \
+            -f body="$release_body" \
             --jq 'select(.draft == true) | .id')
           [[ $rid =~ ^[1-9][0-9]*$ ]]
           for file in "${files[@]}"; do
@@ -132,6 +143,10 @@ jobs:
               'any(.assets[]; .name == $file and .state == "uploaded" and .size == $size and .digest == $hash)' <<< "$draft"
           done
           [[ $(gh api "repos/$GH_REPO/commits/$tag" --jq .sha) == "$GITHUB_SHA" ]]
-          gh api --method PATCH "$releases/$rid" -F draft=false -F prerelease="$preview" --silent
+          if [[ $preview == true ]]; then
+            gh api --method PATCH "$releases/$rid" -F draft=false -F prerelease=true -f make_latest=false --silent
+          else
+            gh api --method PATCH "$releases/$rid" -F draft=false -F prerelease=false --silent
+          fi
           gh api "$releases/$rid" | jq -er --arg tag "$tag" --argjson id "$rid" --argjson pre "$preview" \
             'select(.id == $id and .tag_name == $tag and .prerelease == $pre and .draft == false) | .html_url'

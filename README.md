@@ -6,7 +6,19 @@ DiagSpan is a pair of Windows desktop apps for **consent-based, read-only diagno
 
 **Use only in authorized environments.** CI builds are unsigned and do not replace interactive Windows 11 testing. DiagSpan does not offer remote desktop access, shell commands, file transfer or repairs.
 
-## Safe first-time pairing (v0.1.2 / Protocol v2)
+## Screenshots
+
+Windows 11, v0.1.2 (Simplified Chinese). Addresses and device identifiers are examples. Both fingerprints are hidden.
+
+**Server** — Review connection requests and select a trusted device to see its read-only overview.
+
+![DiagSpan Server with one trusted device online and no pending requests](docs/images/server.png)
+
+**Client** — Check what is shared, disconnect, or choose what happens when you close the window.
+
+![Connected DiagSpan Client showing the sharing scope and the minimize-to-tray option](docs/images/client.png)
+
+## Safe first-time pairing
 
 Download both self-contained Windows x64 executables from the same release. No separate .NET installation is needed. Compare `Get-FileHash .\DiagSpan.Client.exe -Algorithm SHA256` and the equivalent server hash to `SHA256SUMS.txt`. Checksums verify file integrity, not publisher identity.
 
@@ -19,10 +31,43 @@ Starting in `v0.1.2`, DiagSpan uses **mutual TLS (mTLS)** with automatic per-ins
 
 ## Compatibility and upgrade
 
+- **`v0.2.0-beta.1` (prerelease; `v0.1.2` remains the latest stable release) uses protocol v3 and rejects v1/v2.** Update both apps together. To use MCP, opt into extended diagnostics before connecting (see below).
 - **`v0.1.2` uses Protocol v2** and strictly rejects Protocol v1 (`v0.1.0` / `v0.1.1`). Upgrade **both** `DiagSpan.Server.exe` and `DiagSpan.Client.exe` together.
 - Local SQLite persistence stores only trusted device identity metadata (`ClientKeyId`, real computer name, last IP, client version, approval/seen timestamps, and optional friendly name). It never stores diagnostic snapshots, private keys, or resume tokens.
 
 The overview includes the computer name, Windows version and build, OS architecture, uptime, client version and collection time. Treat this information as confidential. Never post real device details, private keys or unredacted logs in public issues.
+
+## Server storage
+
+Closing the server does not delete its data. By default, `%LOCALAPPDATA%\DiagSpan\Server` holds `preferences.json` (listen address, port, language and theme) and `trusted-devices.db` (SQLite device trust and notes).
+
+**Custom folders are available starting in `v0.2.0-beta.1` (prerelease), not in the `v0.1.2` stable release.**
+
+1. Stop the service and open **Storage Settings**. Type or browse to a private local folder for each file. You can use the same folder for both, for example `D:\DiagSpan\Data`.
+2. Check the full paths, choose **Apply & Close**, then confirm. The server copies and verifies the files whose locations changed. It won't overwrite existing destinations. Use empty folders, not shares or links.
+3. Reopen the server under the same Windows account and check the device list and notes. The original files remain in place but are no longer updated.
+
+Keep `storage-paths.json` and `storage-paths.required` in the default folder. The first records the selected folders; the second prevents a missing path file from reactivating old trust records. Do not run an older server against the original database. If a file or folder becomes unavailable, restore access or recover the latest verified backup. The server certificate stays in place and Windows continues to protect the private key.
+
+## Read an authorized snapshot with AI (v0.2.0-beta.1 prerelease)
+
+**A connected device is not automatically shared with AI.** The device port (default `8443`) does not speak MCP. The `v0.1.2` stable release has no MCP server. In `v0.2.0-beta.1` (prerelease), MCP is off by default. Use an approved MCP client that supports Streamable HTTP and Bearer authentication on the same PC as DiagSpan Server.
+
+1. **Client:** review the scope and opt into extended read-only diagnostics before connecting. Basic-only sessions cannot be selected for MCP. The choice is not saved.
+2. **Server:** start the device listener, approve the device and wait for its overview. Open **MCP Settings**, select only the online sessions you need and click **Start MCP**. The default port is `18765`; it must differ from the device port.
+3. **Local AI app:** add a **Streamable HTTP** MCP server using the displayed URL (default `http://127.0.0.1:18765/mcp`). Reveal the temporary token and enter it in the app’s secure credential field. If the app expects a header, set `Authorization: Bearer <current token>`; do not add `Bearer` twice. Never put the token in URLs, chats, tickets or the repository.
+4. **Check:** refresh the tool list. DiagSpan exposes only `list_devices` and `get_overview`. Ask the assistant to run `list_devices` first. Use the returned opaque `deviceId` for `get_overview`, e.g. `{"deviceId":"<ID from this run>"}`, not a computer name, IP or fingerprint.
+5. **Finish:** closing the settings window leaves MCP running. Click **Stop MCP** when done. To change the selected sessions, stop and reselect. Update the token and IDs on every start. Offline and revoked devices cannot be queried; new sessions do not inherit a grant.
+
+Try asking:
+
+> List authorized DiagSpan devices. If there is more than one, ask me to confirm the ID. The PC feels slow. Read the snapshot and check its age, available memory and system disk space, CPU sample and recent errors. Separate evidence from hypotheses and suggest read-only checks. Do not change anything.
+
+**Interpretation:** this is a snapshot, not continuous monitoring. To update it, select the device on the server, click **Refresh** and query it again. In addition to Windows family and build, architecture, uptime and client version, the summary includes CPU, memory, system disk, process count and top five working-set sizes, service and network interface counts, and critical/error/warning counts and frequent event IDs for the past 24 hours (up to 500 matching records per System or Application log). Missing or unavailable values are not zero. `truncated` means incomplete. Neither one CPU sample nor an event ID without its provider establishes a root cause.
+
+**Troubleshooting:** for `401`, check the current token. For `403`, use the exact `127.0.0.1` URL; requests with an `Origin` header are rejected. Do not use a browser address bar or legacy SSE. For an empty device list, check client opt-in, online status and server selection. Never proxy the port to the internet.
+
+**Privacy:** MCP omits real device names, IPs, fingerprints, notes, process names and event text. It cannot run commands or trigger collection. A local app may still forward results to a cloud model. Follow organizational policy. [Microsoft 365 Copilot cloud MCP plugins](https://learn.microsoft.com/en-us/microsoft-365/copilot/extensibility/configure-plugin-mcp-servers) cannot directly reach this loopback address; this is not a verified Copilot connector. With v0.1.2 or a Copilot-only policy, manually share just the approved, redacted metrics and symptoms if permitted. Do not upload databases or configuration files.
 
 ## Build and test
 
@@ -36,7 +81,7 @@ dotnet test tests/DiagSpan.Core.Tests/DiagSpan.Core.Tests.csproj -c Release
 The core tests use loopback networking, ephemeral self-signed test identities, temporary SQLite stores and synthetic data. You can run them without the desktop apps. For packaging, see the [workflow](.github/workflows/build-release.yml).
 
 - Pushes to `main` and manual runs scan, build, test and produce a temporary `DiagSpan-win-x64` artifact. They do **not** publish a release.
-- A pushed `vMAJOR.MINOR.PATCH` tag must match `Directory.Build.props`. A successful run publishes the two executables and their SHA-256 manifest. The workflow initially marks `v0.*` builds as prereleases and does not replace existing releases. See [GitHub Releases](https://github.com/yufeiyohi/diagspan/releases) for the final status of each version.
+- A pushed `vMAJOR.MINOR.PATCH` or `vMAJOR.MINOR.PATCH-beta.N` (lowercase `-beta.`, positive integer `N` without leading zeros) tag must match `Directory.Build.props` (exact case). A successful run publishes the two executables and their SHA-256 manifest without replacing existing releases. The workflow marks `v0.*` and all `-beta.N` builds as prereleases without replacing **Latest** (for example, `v0.1.2` remains the latest stable release while `v0.2.0-beta.1` is published as a prerelease). See [GitHub Releases](https://github.com/yufeiyohi/diagspan/releases) for the final status of each version.
 
 ## License
 

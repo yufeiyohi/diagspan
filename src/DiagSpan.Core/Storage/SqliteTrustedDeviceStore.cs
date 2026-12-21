@@ -45,13 +45,41 @@ public sealed class SqliteTrustedDeviceStore : ITrustedDeviceStore
     private bool _disposed;
 
     public SqliteTrustedDeviceStore(string databasePath)
+        : this(databasePath, requireExisting: false)
+    {
+    }
+
+    public SqliteTrustedDeviceStore(string databasePath, bool requireExisting)
     {
         if (string.IsNullOrWhiteSpace(databasePath))
         {
             throw new ArgumentException("Database path is required.", nameof(databasePath));
         }
 
-        if (!string.Equals(databasePath, ":memory:", StringComparison.Ordinal))
+        var isMemory = string.Equals(databasePath, ":memory:", StringComparison.Ordinal);
+        if (requireExisting)
+        {
+            if (isMemory)
+            {
+                throw new ArgumentException("Existing database path cannot be in-memory.", nameof(databasePath));
+            }
+
+            if (Directory.Exists(databasePath))
+            {
+                throw new IOException("Database path is a directory.");
+            }
+
+            if (!File.Exists(databasePath))
+            {
+                throw new FileNotFoundException("Trusted devices database file was not found.", databasePath);
+            }
+
+            if (new FileInfo(databasePath).Length == 0)
+            {
+                throw new InvalidDataException("Trusted devices database file is empty.");
+            }
+        }
+        else if (!isMemory)
         {
             var dir = Path.GetDirectoryName(databasePath);
             if (!string.IsNullOrEmpty(dir))
@@ -63,14 +91,28 @@ public sealed class SqliteTrustedDeviceStore : ITrustedDeviceStore
         var builder = new SqliteConnectionStringBuilder
         {
             DataSource = databasePath,
-            Mode = SqliteOpenMode.ReadWriteCreate,
+            Mode = requireExisting ? SqliteOpenMode.ReadWrite : SqliteOpenMode.ReadWriteCreate,
             Pooling = false,
         };
 
         _connection = new SqliteConnection(builder.ToString());
-        _connection.Open();
-
-        EnsureSchema();
+        try
+        {
+            _connection.Open();
+            if (requireExisting)
+            {
+                VerifyExistingSchema();
+            }
+            else
+            {
+                EnsureSchema();
+            }
+        }
+        catch
+        {
+            _connection.Dispose();
+            throw;
+        }
     }
 
     public static SqliteTrustedDeviceStore CreateInMemory() => new(":memory:");
@@ -263,6 +305,29 @@ public sealed class SqliteTrustedDeviceStore : ITrustedDeviceStore
         }
     }
 
+    public void BackupTo(string destinationPath)
+    {
+        if (string.IsNullOrWhiteSpace(destinationPath))
+        {
+            throw new ArgumentException("Destination path is required.", nameof(destinationPath));
+        }
+
+        lock (_sync)
+        {
+            ThrowIfDisposed();
+            var destBuilder = new SqliteConnectionStringBuilder
+            {
+                DataSource = destinationPath,
+                Mode = SqliteOpenMode.ReadWriteCreate,
+                Pooling = false,
+            };
+
+            using var destConn = new SqliteConnection(destBuilder.ToString());
+            destConn.Open();
+            _connection.BackupDatabase(destConn);
+        }
+    }
+
     public void Dispose()
     {
         lock (_sync)
@@ -275,6 +340,27 @@ public sealed class SqliteTrustedDeviceStore : ITrustedDeviceStore
             _disposed = true;
             _connection.Dispose();
         }
+    }
+
+    private void VerifyExistingSchema()
+    {
+        using (var checkCmd = _connection.CreateCommand())
+        {
+            checkCmd.CommandText = "PRAGMA quick_check;";
+            var checkResult = checkCmd.ExecuteScalar() as string;
+            if (!string.Equals(checkResult, "ok", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidDataException("Trusted devices database failed SQLite integrity check.");
+            }
+        }
+
+        using var schemaCmd = _connection.CreateCommand();
+        schemaCmd.CommandText = """
+            SELECT ClientKeyId, ComputerName, LastIp, ClientVersion, FirstApprovedAtUtc, LastSeenAtUtc, FriendlyName
+            FROM TrustedDevices
+            LIMIT 0;
+            """;
+        using var reader = schemaCmd.ExecuteReader();
     }
 
     private void EnsureSchema()

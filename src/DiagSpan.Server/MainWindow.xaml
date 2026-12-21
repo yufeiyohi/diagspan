@@ -115,6 +115,32 @@
                             Margin="0,0,0,4"
                             FontWeight="SemiBold"
                             Click="OnStartStopClick" />
+
+                    <Button x:Name="StorageSettingsButton"
+                            Content="{DynamicResource ActionStorageSettings}"
+                            Padding="12,5"
+                            Margin="8,0,0,4"
+                            Click="OnStorageSettingsClick" />
+
+                    <Button x:Name="McpSettingsButton"
+                            Content="{DynamicResource ActionMcpSettings}"
+                            Padding="12,5"
+                            Margin="8,0,0,4"
+                            IsEnabled="False"
+                            Click="OnMcpSettingsClick" />
+
+                    <Border x:Name="McpStatusBadge"
+                            Margin="8,0,0,4"
+                            Padding="8,3"
+                            CornerRadius="4"
+                            Background="{DynamicResource StatusNeutralBrush}"
+                            VerticalAlignment="Center">
+                        <TextBlock x:Name="McpStatusText"
+                                   Text="{DynamicResource McpStatusStopped}"
+                                   Foreground="White"
+                                   FontSize="12"
+                                   FontWeight="SemiBold" />
+                    </Border>
                 </WrapPanel>
 
                 <DockPanel Grid.Row="2">
@@ -287,6 +313,7 @@
                                  HorizontalContentAlignment="Stretch"
                                  SelectionChanged="OnDeviceSelectionChanged"
                                  PreviewMouseRightButtonDown="OnDeviceListPreviewRightMouseDown"
+                                 ContextMenuOpening="OnDeviceListContextMenuOpening"
                                  MouseDoubleClick="OnDeviceListDoubleClick"
                                  KeyDown="OnDeviceListKeyDown">
                             <ListBox.GroupStyle>
@@ -303,7 +330,9 @@
                                 </GroupStyle>
                             </ListBox.GroupStyle>
                             <ListBox.ContextMenu>
-                                <ContextMenu Opened="OnDeviceContextMenuOpened">
+                                <ContextMenu x:Name="DeviceContextMenu"
+                                             Opened="OnDeviceContextMenuOpened"
+                                             Closed="OnDeviceContextMenuClosed">
                                     <MenuItem x:Name="MenuRenameItem" Header="{DynamicResource MenuEditFriendlyName}" Click="OnEditFriendlyNameClick" />
                                     <MenuItem x:Name="MenuCopyRealNameItem" Header="{DynamicResource MenuCopyRealName}" Click="OnCopyRealNameClick" />
                                     <MenuItem x:Name="MenuCopyIpItem" Header="{DynamicResource MenuCopyIp}" Click="OnCopyIpClick" />
@@ -442,6 +471,11 @@
                                     <RowDefinition Height="Auto" />
                                     <RowDefinition Height="Auto" />
                                     <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
                                 </Grid.RowDefinitions>
 
                                 <TextBlock Grid.Row="0" Grid.Column="0" Text="{DynamicResource FieldFriendlyName}" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,4" />
@@ -485,6 +519,21 @@
 
                                 <TextBlock Grid.Row="13" Grid.Column="0" Text="{DynamicResource FieldReceivedAt}" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,4" />
                                 <TextBox x:Name="DetailReceivedAt" Grid.Row="13" Grid.Column="1" Style="{StaticResource SelectableReadOnlyField}" />
+
+                                <TextBlock Grid.Row="14" Grid.Column="0" Text="{DynamicResource FieldDiagCpu}" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,4" />
+                                <TextBox x:Name="DetailDiagCpu" Grid.Row="14" Grid.Column="1" Style="{StaticResource SelectableReadOnlyField}" />
+
+                                <TextBlock Grid.Row="15" Grid.Column="0" Text="{DynamicResource FieldDiagMemory}" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,4" />
+                                <TextBox x:Name="DetailDiagMemory" Grid.Row="15" Grid.Column="1" Style="{StaticResource SelectableReadOnlyField}" />
+
+                                <TextBlock Grid.Row="16" Grid.Column="0" Text="{DynamicResource FieldDiagSystemDrive}" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,4" />
+                                <TextBox x:Name="DetailDiagSystemDrive" Grid.Row="16" Grid.Column="1" Style="{StaticResource SelectableReadOnlyField}" />
+
+                                <TextBlock Grid.Row="17" Grid.Column="0" Text="{DynamicResource FieldDiagSystemEvents}" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,4" />
+                                <TextBox x:Name="DetailDiagSystemEvents" Grid.Row="17" Grid.Column="1" Style="{StaticResource SelectableReadOnlyField}" />
+
+                                <TextBlock Grid.Row="18" Grid.Column="0" Text="{DynamicResource FieldDiagApplicationEvents}" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,4" />
+                                <TextBox x:Name="DetailDiagApplicationEvents" Grid.Row="18" Grid.Column="1" Style="{StaticResource SelectableReadOnlyField}" />
                             </Grid>
                         </StackPanel>
                     </ScrollViewer>

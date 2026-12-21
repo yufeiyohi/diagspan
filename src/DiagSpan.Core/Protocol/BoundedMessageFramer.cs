@@ -9,7 +9,7 @@ namespace DiagSpan.Core.Protocol;
 
 public static class ProtocolConstants
 {
-    public const int CurrentVersion = 2;
+    public const int CurrentVersion = 3;
     public const int LengthPrefixBytes = 4;
     public const int MaxMessageBytes = 64 * 1024;
 }

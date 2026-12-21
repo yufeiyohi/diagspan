@@ -14,8 +14,11 @@
     <sys:String x:Key="LabelServerPort">Port</sys:String>
     <sys:String x:Key="LabelClientFingerprint">This Client Identity (SPKI SHA-256)</sys:String>
     <sys:String x:Key="ActionResetServerTrust">Reset Saved Server Pin</sys:String>
-    <sys:String x:Key="SharingScopeTitle">Basic overview only (read-only)</sys:String>
-    <sys:String x:Key="SharingScopeSummary">Only after you initiate the connection, verify the server fingerprint, and receive operator approval (or persistent trust) will this client share computer name, Windows version and build, OS architecture, uptime, client version, and collection timestamp. No remote control, command execution, or system changes.</sys:String>
+    <sys:String x:Key="SharingScopeTitle">Sharing Scope (Read-Only)</sys:String>
+    <sys:String x:Key="SharingScopeSummary">Default (Basic Overview Only): Only after you initiate the connection, verify the server fingerprint, and receive operator approval (or persistent trust) will this client share computer name, Windows version and build, OS architecture, uptime, client version, and collection timestamp. When unchecked, the server cannot authorize local AI/MCP access to this session. No remote control, command execution, or system changes.</sys:String>
+    <sys:String x:Key="OptionEnableExtendedDiagnostics">Share limited extended read-only diagnostics for this connection (Off by default, not saved)</sys:String>
+    <sys:String x:Key="ExtendedDiagnosticsScopeDetails">When checked, initial connect and manual refreshes also collect read-only Windows 11 summaries: sampled CPU usage, physical memory total/available, system drive total/available, process count &amp; top-5 working sets (rank and memory only, no process names or command lines), service running/stopped counts, network interface total/online counts (no addresses, connections, SSID, or MAC), and capped 24h System/Application Warning/Error/Critical event counts &amp; top numeric Event IDs (no message bodies, source names, or XML; truncation noted).</sys:String>
+    <sys:String x:Key="ExtendedDiagnosticsAiNotice">Server AI/MCP Authorization Notice: Only when this option is checked for the current connection may the server operator authorize local AI/MCP on the server to read the sanitized overview and extended summary (off by default). This choice is locked while connecting, connected, or reconnecting, you can disconnect at any time, and it resets to Off automatically when each manual connection ends.</sys:String>
     <sys:String x:Key="ActionConnect">Connect</sys:String>
     <sys:String x:Key="ActionCancelRequest">Cancel Request</sys:String>
     <sys:String x:Key="ActionDisconnect">Disconnect</sys:String>
@@ -29,7 +32,9 @@
     <sys:String x:Key="StatusVerifyingServer">Verifying server identity...</sys:String>
     <sys:String x:Key="StatusAwaitingApproval">Waiting for server operator approval (up to 60s)...</sys:String>
     <sys:String x:Key="StatusCollectingOverview">Collecting read-only basic overview...</sys:String>
+    <sys:String x:Key="StatusCollectingOverviewWithDiagnostics">Collecting read-only overview and extended diagnostics...</sys:String>
     <sys:String x:Key="StatusSharingOverview">Connected · Sharing basic overview</sys:String>
+    <sys:String x:Key="StatusSharingOverviewWithDiagnostics">Connected · Sharing overview + extended diagnostics</sys:String>
     <sys:String x:Key="StatusTemporarilyOffline">Temporarily offline · Attempting to resume...</sys:String>
     <sys:String x:Key="StatusReconnecting">Resuming session...</sys:String>
     <sys:String x:Key="StatusSessionEnded">Session ended. You may reconnect when ready.</sys:String>
@@ -50,7 +55,7 @@
     <sys:String x:Key="ErrorApprovalCancelled">Connection request cancelled.</sys:String>
     <sys:String x:Key="ErrorRateLimited">Too many requests or server approval queue is full. Please try again shortly.</sys:String>
     <sys:String x:Key="ErrorDuplicateIdentity">An active connection for this device identity already exists on the server.</sys:String>
-    <sys:String x:Key="ErrorProtocolMismatch">Protocol version mismatch. Ensure both Server and Client are v0.1.2 (protocol v2).</sys:String>
+    <sys:String x:Key="ErrorProtocolMismatch">Protocol version mismatch. Ensure both Server and Client support protocol v3 (v0.2.0).</sys:String>
     <sys:String x:Key="ErrorConnectUnavailable">Unable to reach the server. Check the address and port.</sys:String>
     <sys:String x:Key="ErrorTimeout">Connection or handshake timed out.</sys:String>
     <sys:String x:Key="ErrorAuthGeneric">Connection was not authorized.</sys:String>

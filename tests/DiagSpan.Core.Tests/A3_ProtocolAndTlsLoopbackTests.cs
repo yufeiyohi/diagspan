@@ -44,13 +44,19 @@ public sealed class A3_ProtocolAndTlsLoopbackTests
             () => BoundedMessageFramer.ReadEnvelopeAsync(legacyStream, TimeSpan.FromSeconds(2), CancellationToken.None));
         Assert.Equal(SafeErrorCategory.ProtocolViolation, legacyEx.ErrorCategory);
 
+        const string legacyV2Json = """{"Version":2,"Type":1,"Payload":{}}""";
+        await using var legacyV2Stream = BuildRawFrameStream(legacyV2Json);
+        var legacyV2Ex = await Assert.ThrowsAsync<ProtocolException>(
+            () => BoundedMessageFramer.ReadEnvelopeAsync(legacyV2Stream, TimeSpan.FromSeconds(2), CancellationToken.None));
+        Assert.Equal(SafeErrorCategory.ProtocolViolation, legacyV2Ex.ErrorCategory);
+
         const string badVersionJson = """{"Version":99,"Type":1,"Payload":{}}""";
         await using var badVersionStream = BuildRawFrameStream(badVersionJson);
         var badVersionEx = await Assert.ThrowsAsync<ProtocolException>(
             () => BoundedMessageFramer.ReadEnvelopeAsync(badVersionStream, TimeSpan.FromSeconds(2), CancellationToken.None));
         Assert.Equal(SafeErrorCategory.ProtocolViolation, badVersionEx.ErrorCategory);
 
-        const string badTypeJson = """{"Version":2,"Type":999,"Payload":{}}""";
+        const string badTypeJson = """{"Version":3,"Type":999,"Payload":{}}""";
         await using var badTypeStream = BuildRawFrameStream(badTypeJson);
         var badTypeEx = await Assert.ThrowsAsync<ProtocolException>(
             () => BoundedMessageFramer.ReadEnvelopeAsync(badTypeStream, TimeSpan.FromSeconds(2), CancellationToken.None));

@@ -9,44 +9,92 @@ using Microsoft.Win32;
 namespace DiagSpan.Client.Services;
 
 /// <summary>
-/// Windows 11 read-only basic overview collector.
+/// Windows 11 read-only basic overview collector with optional per-session read-only diagnostics.
 /// Uses solely allowed .NET / Windows APIs and never invokes CMD, PowerShell, or batch scripts.
+/// Extended diagnostics are disabled by default and only collected when explicitly authorized.
 /// </summary>
-public sealed class WindowsSystemOverviewCollector : ISystemOverviewCollector
+public sealed class WindowsSystemOverviewCollector : ISystemOverviewCollector, IDisposable
 {
     private const string CurrentVersionSubKey = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
 
-    public Task<SystemOverview> CollectAsync(string deviceId, CancellationToken cancellationToken)
+    private readonly BoundedDiagnosticsCollector? _diagnosticsCollector;
+    private readonly AuthorizedSystemOverviewCollector _authorizedCollector;
+
+    public WindowsSystemOverviewCollector()
+        : this(includeExtendedDiagnostics: false)
     {
-        cancellationToken.ThrowIfCancellationRequested();
+    }
 
-        var computerName = CollectComputerName();
-        cancellationToken.ThrowIfCancellationRequested();
-
-        var (windowsVersion, windowsBuild) = CollectWindowsVersionAndBuild();
-        cancellationToken.ThrowIfCancellationRequested();
-
-        var architecture = CollectOsArchitecture();
-        cancellationToken.ThrowIfCancellationRequested();
-
-        var uptime = CollectUptime();
-        cancellationToken.ThrowIfCancellationRequested();
-
-        var clientVersion = AppVersionReader.GetDisplayVersion(Assembly.GetExecutingAssembly());
-
-        var overview = new SystemOverview
+    public WindowsSystemOverviewCollector(
+        bool includeExtendedDiagnostics,
+        DiagnosticsCollectionOptions? diagnosticsOptions = null)
+    {
+        var baseCollector = new BasicWindowsOverviewCollector();
+        if (includeExtendedDiagnostics)
         {
-            DeviceId = deviceId,
-            ComputerName = computerName,
-            WindowsVersion = windowsVersion,
-            WindowsBuild = windowsBuild,
-            OsArchitecture = architecture,
-            Uptime = uptime,
-            ClientVersion = clientVersion,
-            CollectedAtUtc = DateTimeOffset.UtcNow,
-        };
+            _diagnosticsCollector = new BoundedDiagnosticsCollector(
+                new WindowsDiagnosticsDataSource(),
+                diagnosticsOptions);
+            _authorizedCollector = new AuthorizedSystemOverviewCollector(
+                baseCollector,
+                _diagnosticsCollector,
+                includeDiagnostics: true);
+        }
+        else
+        {
+            _authorizedCollector = new AuthorizedSystemOverviewCollector(
+                baseCollector,
+                diagnosticsCollector: null,
+                includeDiagnostics: false);
+        }
+    }
 
-        return Task.FromResult(overview);
+    public bool IncludesExtendedDiagnostics => _authorizedCollector.IncludesDiagnostics;
+
+    public Task<SystemOverview> CollectAsync(string deviceId, CancellationToken cancellationToken)
+        => _authorizedCollector.CollectAsync(deviceId, cancellationToken);
+
+    public void Dispose()
+    {
+        _diagnosticsCollector?.Dispose();
+    }
+
+    private sealed class BasicWindowsOverviewCollector : ISystemOverviewCollector
+    {
+        public Task<SystemOverview> CollectAsync(string deviceId, CancellationToken cancellationToken)
+        {
+            return Task.Run(() =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                var computerName = CollectComputerName();
+                cancellationToken.ThrowIfCancellationRequested();
+
+                var (windowsVersion, windowsBuild) = CollectWindowsVersionAndBuild();
+                cancellationToken.ThrowIfCancellationRequested();
+
+                var architecture = CollectOsArchitecture();
+                cancellationToken.ThrowIfCancellationRequested();
+
+                var uptime = CollectUptime();
+                cancellationToken.ThrowIfCancellationRequested();
+
+                var clientVersion = AppVersionReader.GetDisplayVersion(Assembly.GetExecutingAssembly());
+
+                return new SystemOverview
+                {
+                    DeviceId = deviceId,
+                    ComputerName = computerName,
+                    WindowsVersion = windowsVersion,
+                    WindowsBuild = windowsBuild,
+                    OsArchitecture = architecture,
+                    Uptime = uptime,
+                    ClientVersion = clientVersion,
+                    CollectedAtUtc = DateTimeOffset.UtcNow,
+                    Diagnostics = null,
+                };
+            }, cancellationToken);
+        }
     }
 
     private static OverviewField<string> CollectComputerName()

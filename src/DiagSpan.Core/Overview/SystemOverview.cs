@@ -46,6 +46,7 @@ public sealed record SystemOverview
     public required OverviewField<TimeSpan?> Uptime { get; init; }
     public required string ClientVersion { get; init; }
     public required DateTimeOffset CollectedAtUtc { get; init; }
+    public SystemDiagnosticsSummary? Diagnostics { get; init; }
 }
 
 public interface ISystemOverviewCollector

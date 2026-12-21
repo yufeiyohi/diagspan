@@ -22,12 +22,6 @@ public static class ServerEnvironmentServices
         return Path.Combine(baseDir, "DiagSpan", "Server");
     }
 
-    public static string GetPreferencesFilePath()
-        => Path.Combine(GetAppDataDirectory(), "preferences.json");
-
-    public static string GetTrustedDevicesDatabasePath()
-        => Path.Combine(GetAppDataDirectory(), "trusted-devices.db");
-
     public static string GetPublicCertificateFilePath()
         => Path.Combine(GetAppDataDirectory(), "server-identity.cer");
 
@@ -93,42 +87,6 @@ public static class ServerEnvironmentServices
         creationParams.Parameters.Add(new CngProperty("Length", BitConverter.GetBytes(2048), CngPropertyOptions.None));
 
         return CngKey.Create(CngAlgorithm.Rsa, keyName, creationParams);
-    }
-
-    public static ServerPreferences LoadPreferences()
-    {
-        try
-        {
-            var path = GetPreferencesFilePath();
-            if (!File.Exists(path))
-            {
-                return new ServerPreferences();
-            }
-
-            return PreferenceSerializer.DeserializeServerPreferences(File.ReadAllText(path));
-        }
-        catch
-        {
-            return new ServerPreferences();
-        }
-    }
-
-    public static void SavePreferences(ServerPreferences preferences)
-    {
-        try
-        {
-            var path = GetPreferencesFilePath();
-            var dir = Path.GetDirectoryName(path);
-            if (!string.IsNullOrEmpty(dir))
-            {
-                Directory.CreateDirectory(dir);
-            }
-
-            File.WriteAllText(path, PreferenceSerializer.SerializeServerPreferences(preferences));
-        }
-        catch
-        {
-        }
     }
 
     public static IReadOnlyList<string> GetAvailableBindAddresses()

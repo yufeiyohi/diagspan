@@ -14,5 +14,6 @@
 
   <ItemGroup>
     <ProjectReference Include="..\DiagSpan.Core\DiagSpan.Core.csproj" />
+    <ProjectReference Include="..\DiagSpan.Mcp\DiagSpan.Mcp.csproj" />
   </ItemGroup>
 </Project>

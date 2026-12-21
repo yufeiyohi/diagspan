@@ -1,6 +1,7 @@
 <Solution>
   <Folder Name="/src/">
     <Project Path="src/DiagSpan.Core/DiagSpan.Core.csproj" />
+    <Project Path="src/DiagSpan.Mcp/DiagSpan.Mcp.csproj" />
     <Project Path="src/DiagSpan.Server/DiagSpan.Server.csproj" />
     <Project Path="src/DiagSpan.Client/DiagSpan.Client.csproj" />
   </Folder>

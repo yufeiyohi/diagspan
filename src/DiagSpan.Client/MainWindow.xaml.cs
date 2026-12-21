@@ -21,14 +21,15 @@ public partial class MainWindow : Window
 {
     private const string TrayIconResourceUri = "pack://application:,,,/Assets/DiagSpan.Client.ico";
 
-    private readonly WindowsSystemOverviewCollector _collector = new();
     private readonly string _clientVersion = AppVersionReader.GetDisplayVersion(Assembly.GetExecutingAssembly());
 
     private ClientConnectionPreferences _preferences;
     private EndpointPreset? _preset;
     private X509Certificate2? _clientIdentityCert;
     private FileServerFingerprintPinStore? _pinStore;
+    private WindowsSystemOverviewCollector? _activeCollector;
     private DiagSpanTlsClient? _client;
+    private bool _activeSessionIncludesDiagnostics;
     private Action<SessionState, string>? _clientStateHandler;
     private CancellationTokenSource? _reconnectCts;
     private Forms.NotifyIcon? _trayIcon;
@@ -354,12 +355,16 @@ public partial class MainWindow : Window
             return;
         }
 
+        var includeExtendedDiagnostics = EnableExtendedDiagnosticsCheckBox.IsChecked == true;
+
         _isSubmitting = true;
         _cancelCurrentSubmitRequested = false;
+        _activeSessionIncludesDiagnostics = includeExtendedDiagnostics;
         ConnectButton.IsEnabled = false;
         ServerHostTextBox.IsEnabled = false;
         ServerPortTextBox.IsEnabled = false;
         ResetServerPinButton.IsEnabled = false;
+        EnableExtendedDiagnosticsCheckBox.IsEnabled = false;
         DisconnectButton.IsEnabled = true;
         DisconnectButton.Content = GetStr("ActionCancelRequest");
 
@@ -377,6 +382,9 @@ public partial class MainWindow : Window
             var targetHost = resolved?.Host ?? rawHost;
             var targetPort = resolved?.Port ?? port;
 
+            var collector = new WindowsSystemOverviewCollector(includeExtendedDiagnostics);
+            _activeCollector = collector;
+
             var client = new DiagSpanTlsClient(
                 new DiagSpanClientOptions
                 {
@@ -387,7 +395,7 @@ public partial class MainWindow : Window
                     PinStore = _pinStore,
                     ConfirmServerFingerprint = ConfirmServerFingerprintOnUiThread,
                 },
-                _collector);
+                collector);
 
             Action<SessionState, string> handler = (state, taskKey) => OnClientStateChanged(client, state, taskKey);
             client.StateChanged += handler;
@@ -406,6 +414,7 @@ public partial class MainWindow : Window
             {
                 ErrorTextBlock.Text = MapSafeError(result.ErrorCategory);
                 await DisposeCurrentClientAsync();
+                ResetExtendedDiagnosticsOption();
                 UpdateUiForState(SessionState.Disconnected, "Status.Disconnected");
                 return;
             }
@@ -425,6 +434,11 @@ public partial class MainWindow : Window
             _isSubmitting = false;
             _cancelCurrentSubmitRequested = false;
             var activeState = _client?.State ?? SessionState.Disconnected;
+            if (activeState is SessionState.Disconnected or SessionState.Ended)
+            {
+                ResetExtendedDiagnosticsOption();
+            }
+
             UpdateUiForState(activeState, _client?.CurrentTaskKey ?? "Status.Disconnected");
         }
     }
@@ -468,6 +482,7 @@ public partial class MainWindow : Window
         ErrorTextBlock.Text = string.Empty;
         _connectedTargetDisplay = null;
         await DisposeCurrentClientAsync();
+        ResetExtendedDiagnosticsOption();
         UpdateUiForState(SessionState.Disconnected, "Status.Disconnected");
     }
 
@@ -481,17 +496,19 @@ public partial class MainWindow : Window
                 return;
             }
 
+            if (state == SessionState.Ended)
+            {
+                CancelReconnectLoop();
+                _connectedTargetDisplay = null;
+                ResetExtendedDiagnosticsOption();
+                ErrorTextBlock.Text = GetStr("StatusSessionEnded");
+            }
+
             UpdateUiForState(state, taskKey);
 
             if (state == SessionState.TemporarilyOffline && !_cancelCurrentSubmitRequested)
             {
                 StartReconnectLoop();
-            }
-            else if (state == SessionState.Ended)
-            {
-                CancelReconnectLoop();
-                _connectedTargetDisplay = null;
-                ErrorTextBlock.Text = GetStr("StatusSessionEnded");
             }
         });
     }
@@ -561,8 +578,10 @@ public partial class MainWindow : Window
     {
         var client = _client;
         var handler = _clientStateHandler;
+        var collector = _activeCollector;
         _client = null;
         _clientStateHandler = null;
+        _activeCollector = null;
         if (client is not null)
         {
             if (handler is not null)
@@ -572,6 +591,14 @@ public partial class MainWindow : Window
 
             await client.DisposeAsync();
         }
+
+        collector?.Dispose();
+    }
+
+    private void ResetExtendedDiagnosticsOption()
+    {
+        _activeSessionIncludesDiagnostics = false;
+        EnableExtendedDiagnosticsCheckBox.IsChecked = false;
     }
 
     private void UpdateUiForState(SessionState state, string taskKey)
@@ -591,10 +618,13 @@ public partial class MainWindow : Window
         ServerHostTextBox.IsEnabled = isIdle && !_isSubmitting;
         ServerPortTextBox.IsEnabled = isIdle && !_isSubmitting;
         ResetServerPinButton.IsEnabled = isIdle && !_isSubmitting;
+        EnableExtendedDiagnosticsCheckBox.IsEnabled = isIdle && !_isSubmitting;
 
         StatusBadgeText.Text = state switch
         {
-            SessionState.Connected => GetStr("StatusSharingOverview"),
+            SessionState.Connected => _activeSessionIncludesDiagnostics
+                ? GetStr("StatusSharingOverviewWithDiagnostics")
+                : GetStr("StatusSharingOverview"),
             SessionState.AwaitingApproval => GetStr("StatusAwaitingApproval"),
             SessionState.TemporarilyOffline => GetStr("StatusTemporarilyOffline"),
             SessionState.Authenticating => GetStr("StatusVerifyingServer"),
@@ -613,8 +643,12 @@ public partial class MainWindow : Window
         {
             "Status.VerifyingServer" => GetStr("StatusVerifyingServer"),
             "Status.AwaitingApproval" => GetStr("StatusAwaitingApproval"),
-            "Status.CollectingOverview" => GetStr("StatusCollectingOverview"),
-            "Status.SharingOverview" => GetStr("StatusSharingOverview"),
+            "Status.CollectingOverview" => _activeSessionIncludesDiagnostics
+                ? GetStr("StatusCollectingOverviewWithDiagnostics")
+                : GetStr("StatusCollectingOverview"),
+            "Status.SharingOverview" => _activeSessionIncludesDiagnostics
+                ? GetStr("StatusSharingOverviewWithDiagnostics")
+                : GetStr("StatusSharingOverview"),
             "Status.TemporarilyOffline" => GetStr("StatusTemporarilyOffline"),
             "Status.Reconnecting" => GetStr("StatusReconnecting"),
             _ => GetStr("StatusDisconnected"),

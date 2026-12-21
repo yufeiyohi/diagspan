@@ -1,0 +1,332 @@
+<Window x:Class="DiagSpan.Server.McpSettingsWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="{DynamicResource DialogMcpTitle}"
+        Background="{DynamicResource AppBackgroundBrush}"
+        Foreground="{DynamicResource TextPrimaryBrush}"
+        Width="700"
+        MinWidth="600"
+        MinHeight="580"
+        SizeToContent="Height"
+        WindowStartupLocation="CenterOwner"
+        ResizeMode="CanMinimize">
+    <Grid Margin="16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- Header & Status Badge -->
+        <DockPanel Grid.Row="0" Margin="0,0,0,12">
+            <TextBlock Text="{DynamicResource DialogMcpTitle}"
+                       FontSize="16"
+                       FontWeight="SemiBold"
+                       VerticalAlignment="Center" />
+            <Border x:Name="McpDialogStatusBadge"
+                    DockPanel.Dock="Right"
+                    Padding="9,3"
+                    CornerRadius="4"
+                    Background="{DynamicResource StatusNeutralBrush}"
+                    VerticalAlignment="Center">
+                <TextBlock x:Name="McpDialogStatusText"
+                           Text="{DynamicResource McpStatusStopped}"
+                           Foreground="White"
+                           FontSize="12"
+                           FontWeight="SemiBold" />
+            </Border>
+        </DockPanel>
+
+        <!-- Prominent Security & Privacy Notice -->
+        <Border Grid.Row="1"
+                Background="{DynamicResource SubtleSurfaceBrush}"
+                BorderBrush="{DynamicResource StatusOfflineBrush}"
+                BorderThickness="1.5"
+                CornerRadius="6"
+                Padding="10"
+                Margin="0,0,0,12">
+            <StackPanel>
+                <TextBlock Text="{DynamicResource McpSecurityWarningTitle}"
+                           Foreground="{DynamicResource StatusOfflineBrush}"
+                           FontWeight="SemiBold"
+                           Margin="0,0,0,4" />
+                <TextBlock Text="{DynamicResource McpSecurityWarningBody}"
+                           Foreground="{DynamicResource TextPrimaryBrush}"
+                           TextWrapping="Wrap"
+                           FontSize="12.5" />
+            </StackPanel>
+        </Border>
+
+        <!-- Online Sessions Grant Checklist & Anonymous MCP deviceId Mapping -->
+        <Border Grid.Row="2"
+                Background="{DynamicResource CardBackgroundBrush}"
+                BorderBrush="{DynamicResource BorderSubtleBrush}"
+                BorderThickness="1"
+                CornerRadius="6"
+                Padding="12"
+                Margin="0,0,0,12">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+
+                <TextBlock Grid.Row="0"
+                           Text="{DynamicResource SectionMcpSessions}"
+                           FontWeight="SemiBold"
+                           Margin="0,0,0,4" />
+
+                <TextBlock x:Name="SessionsHintTextBlock"
+                           Grid.Row="1"
+                           Text="{DynamicResource McpSessionsHintStopped}"
+                           Foreground="{DynamicResource TextSecondaryBrush}"
+                           TextWrapping="Wrap"
+                           FontSize="12"
+                           Margin="0,0,0,8" />
+
+                <Border Grid.Row="2"
+                        Background="{DynamicResource SubtleSurfaceBrush}"
+                        BorderBrush="{DynamicResource BorderSubtleBrush}"
+                        BorderThickness="1"
+                        CornerRadius="4"
+                        MinHeight="145"
+                        MaxHeight="225">
+                    <Grid>
+                        <ScrollViewer VerticalScrollBarVisibility="Auto"
+                                      HorizontalScrollBarVisibility="Disabled"
+                                      Padding="6">
+                            <ItemsControl x:Name="SessionsItemsControl">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Border Background="{DynamicResource CardBackgroundBrush}"
+                                                BorderBrush="{DynamicResource BorderSubtleBrush}"
+                                                BorderThickness="1"
+                                                CornerRadius="4"
+                                                Padding="8,6"
+                                                Margin="0,0,0,5">
+                                            <DockPanel>
+                                                <!-- Right side: Anonymous MCP deviceId mapping (when active) or offline note -->
+                                                <StackPanel DockPanel.Dock="Right"
+                                                            Orientation="Horizontal"
+                                                            VerticalAlignment="Center"
+                                                            Margin="10,0,0,0">
+                                                    <StackPanel Orientation="Horizontal"
+                                                                VerticalAlignment="Center"
+                                                                Visibility="{Binding DeviceIdVisibility}">
+                                                        <TextBlock Text="{DynamicResource LabelMcpAnonymousDeviceId}"
+                                                                   Foreground="{DynamicResource TextSecondaryBrush}"
+                                                                   FontSize="11.5"
+                                                                   VerticalAlignment="Center"
+                                                                   Margin="0,0,4,0" />
+                                                        <TextBox Text="{Binding OpaqueDeviceId, Mode=OneWay}"
+                                                                 IsReadOnly="True"
+                                                                 BorderThickness="0"
+                                                                 Background="Transparent"
+                                                                 Foreground="{DynamicResource AccentBrush}"
+                                                                 FontFamily="Consolas"
+                                                                 FontSize="11.5"
+                                                                 FontWeight="SemiBold"
+                                                                 VerticalAlignment="Center"
+                                                                 Padding="0" />
+                                                        <Button Content="{DynamicResource ActionCopyDeviceId}"
+                                                                Tag="{Binding OpaqueDeviceId}"
+                                                                Padding="6,2"
+                                                                Margin="6,0,0,0"
+                                                                FontSize="11"
+                                                                Click="OnCopyOpaqueDeviceIdClick" />
+                                                    </StackPanel>
+                                                    <TextBlock Text="{Binding StatusNote}"
+                                                               Foreground="{DynamicResource StatusOfflineBrush}"
+                                                               FontSize="11.5"
+                                                               VerticalAlignment="Center"
+                                                               Visibility="{Binding StatusNoteVisibility}" />
+                                                </StackPanel>
+
+                                                <!-- Left side: Local-only real/friendly device name & short session ID -->
+                                                <CheckBox IsChecked="{Binding IsSelected, Mode=TwoWay}"
+                                                          IsEnabled="{Binding IsSelectionEditable}"
+                                                          Click="OnSessionCheckBoxClick"
+                                                          VerticalContentAlignment="Center">
+                                                    <StackPanel>
+                                                        <StackPanel Orientation="Horizontal">
+                                                            <TextBlock Text="{Binding DisplayName}"
+                                                                       FontWeight="SemiBold"
+                                                                       Foreground="{DynamicResource TextPrimaryBrush}" />
+                                                            <TextBlock Text="{Binding LocalOnlyTag}"
+                                                                       Foreground="{DynamicResource TextSecondaryBrush}"
+                                                                       FontSize="11"
+                                                                       Margin="6,1,0,0" />
+                                                        </StackPanel>
+                                                        <TextBlock Text="{Binding IdentifierSubtitle}"
+                                                                   FontFamily="Consolas"
+                                                                   FontSize="11.5"
+                                                                   Foreground="{DynamicResource TextSecondaryBrush}" />
+                                                    </StackPanel>
+                                                </CheckBox>
+                                            </DockPanel>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </ScrollViewer>
+
+                        <TextBlock x:Name="SessionsEmptyTextBlock"
+                                   Text="{DynamicResource McpSessionsEmptyHint}"
+                                   Foreground="{DynamicResource TextSecondaryBrush}"
+                                   TextWrapping="Wrap"
+                                   HorizontalAlignment="Center"
+                                   VerticalAlignment="Center"
+                                   Margin="16"
+                                   Visibility="Collapsed" />
+                    </Grid>
+                </Border>
+            </Grid>
+        </Border>
+
+        <!-- Port & Read-Only Local Endpoint -->
+        <Border Grid.Row="3"
+                Background="{DynamicResource CardBackgroundBrush}"
+                BorderBrush="{DynamicResource BorderSubtleBrush}"
+                BorderThickness="1"
+                CornerRadius="6"
+                Padding="12"
+                Margin="0,0,0,12">
+            <StackPanel>
+                <TextBlock Text="{DynamicResource SectionMcpEndpoint}"
+                           FontWeight="SemiBold"
+                           Margin="0,0,0,8" />
+
+                <DockPanel Margin="0,0,0,6">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,12,0">
+                        <TextBlock Text="{DynamicResource LabelMcpPort}"
+                                   Foreground="{DynamicResource TextSecondaryBrush}"
+                                   VerticalAlignment="Center"
+                                   Margin="0,0,6,0" />
+                        <TextBox x:Name="McpPortTextBox"
+                                 Width="82"
+                                 Padding="6,3"
+                                 VerticalContentAlignment="Center"
+                                 Background="{DynamicResource SubtleSurfaceBrush}"
+                                 Foreground="{DynamicResource TextPrimaryBrush}"
+                                 BorderBrush="{DynamicResource BorderSubtleBrush}"
+                                 TextChanged="OnMcpPortTextChanged" />
+                    </StackPanel>
+                    <TextBlock x:Name="PortSeparationHintTextBlock"
+                               Foreground="{DynamicResource TextSecondaryBrush}"
+                               FontSize="11.5"
+                               TextWrapping="Wrap"
+                               VerticalAlignment="Center" />
+                </DockPanel>
+
+                <TextBlock Text="{DynamicResource LabelMcpEndpointUrl}"
+                           Foreground="{DynamicResource TextSecondaryBrush}"
+                           FontSize="12"
+                           Margin="0,2,0,4" />
+                <DockPanel>
+                    <Button x:Name="CopyEndpointButton"
+                            DockPanel.Dock="Right"
+                            Content="{DynamicResource ActionCopyEndpoint}"
+                            Padding="10,4"
+                            Margin="8,0,0,0"
+                            Click="OnCopyEndpointClick" />
+                    <TextBox x:Name="EndpointUrlTextBox"
+                             IsReadOnly="True"
+                             FontFamily="Consolas"
+                             FontSize="12.5"
+                             Padding="6,4"
+                             Background="{DynamicResource SubtleSurfaceBrush}"
+                             Foreground="{DynamicResource TextPrimaryBrush}"
+                             BorderBrush="{DynamicResource BorderSubtleBrush}"
+                             VerticalContentAlignment="Center" />
+                </DockPanel>
+            </StackPanel>
+        </Border>
+
+        <!-- Access Token (Masked by Default, Temporary Reveal, Cleared on Close) -->
+        <Border Grid.Row="4"
+                Background="{DynamicResource CardBackgroundBrush}"
+                BorderBrush="{DynamicResource BorderSubtleBrush}"
+                BorderThickness="1"
+                CornerRadius="6"
+                Padding="12"
+                Margin="0,0,0,10">
+            <StackPanel>
+                <TextBlock Text="{DynamicResource SectionMcpToken}"
+                           FontWeight="SemiBold"
+                           Margin="0,0,0,4" />
+                <TextBlock Text="{DynamicResource McpTokenMaskedHint}"
+                           Foreground="{DynamicResource TextSecondaryBrush}"
+                           TextWrapping="Wrap"
+                           FontSize="11.5"
+                           Margin="0,0,0,8" />
+                <DockPanel>
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                        <Button x:Name="ToggleTokenVisibilityButton"
+                                Content="{DynamicResource ActionShowTokenTemporarily}"
+                                Padding="10,4"
+                                Margin="8,0,6,0"
+                                Click="OnToggleTokenVisibilityClick" />
+                        <Button x:Name="CopyTokenButton"
+                                Content="{DynamicResource ActionCopyToken}"
+                                Padding="10,4"
+                                Click="OnCopyTokenClick" />
+                    </StackPanel>
+                    <TextBox x:Name="TokenDisplayTextBox"
+                             IsReadOnly="True"
+                             FontFamily="Consolas"
+                             FontSize="12.5"
+                             Padding="6,4"
+                             Background="{DynamicResource SubtleSurfaceBrush}"
+                             Foreground="{DynamicResource TextPrimaryBrush}"
+                             BorderBrush="{DynamicResource BorderSubtleBrush}"
+                             VerticalContentAlignment="Center" />
+                </DockPanel>
+            </StackPanel>
+        </Border>
+
+        <!-- Inline Status & Safe Error Feedback -->
+        <StackPanel Grid.Row="5" Margin="0,0,0,10">
+            <TextBlock x:Name="DialogStatusTextBlock"
+                       Foreground="{DynamicResource TextSecondaryBrush}"
+                       TextWrapping="Wrap"
+                       FontSize="12"
+                       Visibility="Collapsed" />
+            <TextBlock x:Name="DialogErrorTextBlock"
+                       Foreground="{DynamicResource StatusErrorBrush}"
+                       TextWrapping="Wrap"
+                       FontSize="12"
+                       Margin="0,2,0,0"
+                       Visibility="Collapsed" />
+        </StackPanel>
+
+        <!-- Action Buttons -->
+        <StackPanel Grid.Row="6"
+                    Orientation="Horizontal"
+                    HorizontalAlignment="Right">
+            <Button x:Name="StartMcpButton"
+                    Content="{DynamicResource ActionStartMcp}"
+                    MinWidth="96"
+                    Padding="12,5"
+                    Margin="0,0,8,0"
+                    FontWeight="SemiBold"
+                    Click="OnStartMcpClick" />
+            <Button x:Name="StopMcpButton"
+                    Content="{DynamicResource ActionStopMcp}"
+                    MinWidth="96"
+                    Padding="12,5"
+                    Margin="0,0,8,0"
+                    Click="OnStopMcpClick" />
+            <Button x:Name="CloseDialogButton"
+                    Content="{DynamicResource ActionClose}"
+                    MinWidth="84"
+                    Padding="12,5"
+                    IsCancel="True"
+                    Click="OnCloseClick" />
+        </StackPanel>
+    </Grid>
+</Window>

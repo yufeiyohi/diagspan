@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Globalization;
+using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
@@ -21,54 +22,62 @@ using DiagSpan.Core.Security;
 using DiagSpan.Core.Sessions;
 using DiagSpan.Core.Storage;
 using DiagSpan.Core.Transport;
+using DiagSpan.Mcp;
 using DiagSpan.Server.Services;
+using Microsoft.Win32;
 
 namespace DiagSpan.Server;
 
 public partial class MainWindow : Window
 {
     private readonly DeviceSelectionGuard _selectionGuard = new();
+    private readonly DeviceContextMenuCoordinator _contextMenuCoordinator = new();
+    private readonly SemaphoreSlim _mcpLifecycleLock = new(1, 1);
     private readonly DispatcherTimer _uiTimer = new() { Interval = TimeSpan.FromSeconds(1) };
     private readonly ObservableCollection<PendingApprovalItem> _pendingItems = new();
     private readonly HashSet<string> _notifiedPendingRequestIds = new(StringComparer.Ordinal);
 
+    private ServerStorageInstanceLock? _storageInstanceLock;
+    private ServerStoragePaths? _storagePaths;
     private SqliteTrustedDeviceStore? _trustedDeviceStore;
-    private ServerPreferences _preferences;
+    private ServerPreferences _preferences = new();
     private X509Certificate2? _serverIdentityCert;
     private DiagSpanTlsServer? _server;
+    private ActiveMcpRun? _activeMcpRun;
+    private McpSettingsWindow? _openMcpSettingsWindow;
+    private int _mcpConfiguredPort = McpSessionGrant.DefaultPort;
     private bool _isInitializing = true;
+    private bool _isTransitioningService;
+    private bool _isMigratingStorage;
+    private bool _storageMigrationCompleted;
     private bool _isUpdatingDeviceList;
     private bool _isRefreshingOverview;
     private bool _isShuttingDown;
     private bool _shutdownCompleted;
-    private bool _rightClickHitValidItem;
     private string? _selectedClientKeyId;
 
     public MainWindow()
     {
         InitializeComponent();
 
-        _preferences = ServerEnvironmentServices.LoadPreferences();
-        ServerEnvironmentServices.ApplyLanguageAndTheme(Application.Current, _preferences.Language, _preferences.Theme);
-
+        ServerEnvironmentServices.ApplyLanguageAndTheme(Application.Current, AppLanguage.System, AppTheme.System);
         VersionTextBlock.Text = $"v{AppVersionReader.GetDisplayVersion(Assembly.GetExecutingAssembly())}";
         PendingApprovalsItemsControl.ItemsSource = _pendingItems;
 
-        if (!InitializeTrustedDeviceStore())
+        var defaultAppDataDir = ServerEnvironmentServices.GetAppDataDirectory();
+        if (!TryAcquireInstanceLock(defaultAppDataDir, out var startupErrorMessage)
+            || !TryResolveStoragePaths(defaultAppDataDir, out startupErrorMessage)
+            || !TryLoadPreferences(out startupErrorMessage))
         {
-            Closing += OnWindowClosing;
-            _isInitializing = false;
-            Loaded += (_, _) =>
-            {
-                MessageBox.Show(
-                    this,
-                    GetStr("ErrorDatabaseInitFailed"),
-                    GetStr("AppTitle"),
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Error);
-                _shutdownCompleted = true;
-                Close();
-            };
+            AbortStartupWithError(startupErrorMessage);
+            return;
+        }
+
+        ServerEnvironmentServices.ApplyLanguageAndTheme(Application.Current, _preferences.Language, _preferences.Theme);
+
+        if (!InitializeTrustedDeviceStore(out startupErrorMessage))
+        {
+            AbortStartupWithError(startupErrorMessage);
             return;
         }
 
@@ -87,18 +96,127 @@ public partial class MainWindow : Window
         RefreshDeviceListAndDetails();
     }
 
-    private bool InitializeTrustedDeviceStore()
+    private void AbortStartupWithError(string message)
+    {
+        SetLastError(message);
+        StartStopButton.IsEnabled = false;
+        StorageSettingsButton.IsEnabled = false;
+        McpSettingsButton.IsEnabled = false;
+        Closing += OnWindowClosing;
+        _isInitializing = false;
+        Loaded += (_, _) =>
+        {
+            MessageBox.Show(
+                this,
+                message,
+                GetStr("AppTitle"),
+                MessageBoxButton.OK,
+                MessageBoxImage.Error);
+            _storageInstanceLock?.Dispose();
+            _storageInstanceLock = null;
+            _shutdownCompleted = true;
+            Close();
+        };
+    }
+
+    private bool TryAcquireInstanceLock(string defaultAppDataDir, out string errorMessage)
     {
         try
         {
-            _trustedDeviceStore = new SqliteTrustedDeviceStore(ServerEnvironmentServices.GetTrustedDevicesDatabasePath());
+            _storageInstanceLock = ServerStorageInstanceLock.TryAcquire(defaultAppDataDir);
+            if (_storageInstanceLock is null)
+            {
+                errorMessage = GetStr("ErrorStorageInstanceLocked");
+                return false;
+            }
+
+            errorMessage = string.Empty;
             return true;
         }
         catch
         {
+            errorMessage = GetStr("ErrorStorageMarkerCorrupted");
+            return false;
+        }
+    }
+
+    private bool TryResolveStoragePaths(string defaultAppDataDir, out string errorMessage)
+    {
+        try
+        {
+            _storagePaths = ServerStorageManager.ResolvePaths(defaultAppDataDir);
+            errorMessage = string.Empty;
+            return true;
+        }
+        catch (ServerStorageException ex)
+        {
+            _storagePaths = null;
+            errorMessage = MapStorageErrorMessage(ex.ErrorCode, isStartup: true);
+            return false;
+        }
+        catch
+        {
+            _storagePaths = null;
+            errorMessage = GetStr("ErrorStorageMarkerCorrupted");
+            return false;
+        }
+    }
+
+    private bool TryLoadPreferences(out string errorMessage)
+    {
+        try
+        {
+            _preferences = ServerStorageManager.LoadPreferences(_storagePaths!);
+            errorMessage = string.Empty;
+            return true;
+        }
+        catch (ServerStorageException ex)
+        {
+            errorMessage = MapStorageErrorMessage(ex.ErrorCode, isStartup: true);
+            return false;
+        }
+        catch
+        {
+            errorMessage = GetStr("ErrorStorageCustomPrefsCorrupted");
+            return false;
+        }
+    }
+
+    private void TrySavePreferences()
+    {
+        if (_storagePaths is null || _isMigratingStorage || _storageMigrationCompleted)
+        {
+            return;
+        }
+
+        try
+        {
+            ServerStorageManager.SavePreferences(_storagePaths, _preferences);
+        }
+        catch
+        {
+            SetLastError(GetStr("ErrorPreferencesSaveFailed"));
+        }
+    }
+
+    private bool InitializeTrustedDeviceStore(out string errorMessage)
+    {
+        try
+        {
+            _trustedDeviceStore = ServerStorageManager.OpenTrustedDeviceStore(_storagePaths!);
+            errorMessage = string.Empty;
+            return true;
+        }
+        catch (ServerStorageException ex)
+        {
             _trustedDeviceStore = null;
-            SetLastError(GetStr("ErrorDatabaseInitFailed"));
-            StartStopButton.IsEnabled = false;
+            errorMessage = MapStorageErrorMessage(ex.ErrorCode, isStartup: true);
+            return false;
+        }
+        catch
+        {
+            _trustedDeviceStore = null;
+            errorMessage = GetStr("ErrorDatabaseInitFailed");
             return false;
         }
     }
@@ -153,7 +271,7 @@ public partial class MainWindow : Window
 
     private void OnPreferenceSelectorChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_isInitializing)
+        if (_isInitializing || _isMigratingStorage || _storageMigrationCompleted)
         {
             return;
         }
@@ -168,7 +286,7 @@ public partial class MainWindow : Window
         };
 
         ServerEnvironmentServices.ApplyLanguageAndTheme(Application.Current, selectedLang, selectedTheme);
-        ServerEnvironmentServices.SavePreferences(_preferences);
+        TrySavePreferences();
 
         _isInitializing = true;
         PopulateOptionCombos();
@@ -190,6 +308,11 @@ public partial class MainWindow : Window
 
     private async void OnStartStopClick(object sender, RoutedEventArgs e)
     {
+        if (_isMigratingStorage || _storageMigrationCompleted)
+        {
+            return;
+        }
+
         if (_trustedDeviceStore is null)
         {
             SetLastError(GetStr("ErrorDatabaseInitFailed"));
@@ -199,7 +322,8 @@ public partial class MainWindow : Window
         if (_server is not null && _server.IsRunning)
         {
             var hasActive = _server.SessionManager.GetVisibleSessions().Count > 0
-                || _server.SessionManager.GetPendingApprovals().Count > 0;
+                || _server.SessionManager.GetPendingApprovals().Count > 0
+                || IsMcpRunning();
             if (hasActive)
             {
                 var confirm = MessageBox.Show(
@@ -254,7 +378,8 @@ public partial class MainWindow : Window
             return;
         }
 
-        StartStopButton.IsEnabled = false;
+        _isTransitioningService = true;
+        UpdateServiceUiState();
         try
         {
             var server = new DiagSpanTlsServer(new DiagSpanServerOptions
@@ -277,8 +402,8 @@ public partial class MainWindow : Window
                 BindAddress = bindAddress.ToString(),
                 Port = port,
             };
-            ServerEnvironmentServices.SavePreferences(_preferences);
             SetCurrentAction(GetStr("ServiceStatusRunning"));
+            TrySavePreferences();
         }
         catch (SocketException)
         {
@@ -290,7 +415,7 @@ public partial class MainWindow : Window
         }
         finally
         {
-            StartStopButton.IsEnabled = _trustedDeviceStore is not null;
+            _isTransitioningService = false;
             UpdateServiceUiState();
             RefreshPendingApprovals();
             RefreshDeviceListAndDetails();
@@ -299,10 +424,15 @@ public partial class MainWindow : Window
 
     private async Task StopServerAsync()
     {
+        _isTransitioningService = true;
+        UpdateServiceUiState();
+
+        // Always stop the local MCP host and revoke session grants before stopping the diagnostic server.
+        await StopMcpAsync();
+
         var server = _server;
         _server = null;
 
-        StartStopButton.IsEnabled = false;
         try
         {
             if (server is not null)
@@ -318,13 +448,698 @@ public partial class MainWindow : Window
         {
             _notifiedPendingRequestIds.Clear();
             _selectionGuard.Select(null);
-            StartStopButton.IsEnabled = _trustedDeviceStore is not null;
+            _isTransitioningService = false;
             UpdateServiceUiState();
             RefreshPendingApprovals();
             RefreshDeviceListAndDetails();
             SetCurrentAction(GetStr("ServiceStatusStopped"));
         }
     }
+
+    private void OnMcpSettingsClick(object sender, RoutedEventArgs e)
+    {
+        if (_server is null
+            || !_server.IsRunning
+            || _isTransitioningService
+            || _isShuttingDown
+            || _isMigratingStorage
+            || _storageMigrationCompleted)
+        {
+            return;
+        }
+
+        var dialog = new McpSettingsWindow(
+            owner: this,
+            initialPort: _mcpConfiguredPort,
+            getVisibleSessions: GetVisibleSessionsForMcp,
+            getDeviceListenerPort: GetActiveDeviceListenerPort,
+            getRunSnapshot: GetMcpRunUiSnapshot,
+            startMcpAsync: StartMcpFromDialogAsync,
+            stopMcpAsync: StopMcpAsync);
+
+        _openMcpSettingsWindow = dialog;
+        try
+        {
+            _ = dialog.ShowDialog();
+            _mcpConfiguredPort = dialog.SelectedPort;
+        }
+        finally
+        {
+            _openMcpSettingsWindow = null;
+            UpdateServiceUiState();
+        }
+    }
+
+    private IReadOnlyList<DeviceSessionSnapshot> GetVisibleSessionsForMcp()
+    {
+        var server = _server;
+        if (server is null || !server.IsRunning)
+        {
+            return Array.Empty<DeviceSessionSnapshot>();
+        }
+
+        return server.SessionManager.GetVisibleSessions();
+    }
+
+    private int? GetActiveDeviceListenerPort()
+    {
+        var server = _server;
+        if (server is null || !server.IsRunning)
+        {
+            return null;
+        }
+
+        return server.BoundEndPoint?.Port ?? server.Options.Port;
+    }
+
+    private bool IsMcpRunning()
+    {
+        var run = Volatile.Read(ref _activeMcpRun);
+        return run is not null && run.Host.IsRunning;
+    }
+
+    private McpSettingsWindow.McpRunUiSnapshot GetMcpRunUiSnapshot()
+    {
+        var run = Volatile.Read(ref _activeMcpRun);
+        if (run is null)
+        {
+            return McpSettingsWindow.McpRunUiSnapshot.Stopped;
+        }
+
+        try
+        {
+            if (!run.Host.IsRunning)
+            {
+                return McpSettingsWindow.McpRunUiSnapshot.Stopped;
+            }
+
+            return new McpSettingsWindow.McpRunUiSnapshot(
+                IsRunning: true,
+                Port: run.Host.Port > 0 ? run.Host.Port : null,
+                EndpointUrl: run.Host.Endpoint,
+                AccessToken: run.Host.Token,
+                GrantedSessionIds: run.Grant.GrantedSessionIds,
+                DeviceIdBySessionId: run.Host.GetActiveDeviceIdMap());
+        }
+        catch
+        {
+            return McpSettingsWindow.McpRunUiSnapshot.Stopped;
+        }
+    }
+
+    private async Task<McpSettingsWindow.McpDialogStartOutcome> StartMcpFromDialogAsync(
+        int port,
+        IReadOnlyList<string> selectedSessionIds)
+    {
+        await _mcpLifecycleLock.WaitAsync();
+        try
+        {
+            var activeServer = _server;
+            if (activeServer is null || !activeServer.IsRunning || _isTransitioningService || _isShuttingDown)
+            {
+                return new McpSettingsWindow.McpDialogStartOutcome(false, GetStr("ErrorMcpServerNotRunning"));
+            }
+
+            if (IsMcpRunning())
+            {
+                return new McpSettingsWindow.McpDialogStartOutcome(true, null);
+            }
+
+            var activeDevicePort = activeServer.BoundEndPoint?.Port ?? activeServer.Options.Port;
+            if (!McpSessionGrant.TryValidatePort(port.ToString(CultureInfo.InvariantCulture), activeDevicePort, out var validatedPort, out var portError))
+            {
+                var portMsg = portError == McpPortValidationError.ConflictsWithDeviceListenerPort
+                    ? GetStr("ErrorMcpPortConflict")
+                    : GetStr("ErrorMcpInvalidPort");
+                return new McpSettingsWindow.McpDialogStartOutcome(false, portMsg);
+            }
+
+            // Create a fresh, independent grant per MCP run and bind the MCP host callback directly
+            // to the thread-safe SessionManager without touching the UI thread.
+            var sessionManager = activeServer.SessionManager;
+            var runGrant = new McpSessionGrant();
+            var activation = runGrant.Activate(selectedSessionIds, sessionManager.GetVisibleSessions());
+            if (!activation.Succeeded)
+            {
+                var activationMsg = activation.Error switch
+                {
+                    McpGrantActivationError.NoSessionsSelected => GetStr("ErrorMcpNoSessionsSelected"),
+                    McpGrantActivationError.NoEligibleOnlineSessions => GetStr("ErrorMcpNoEligibleSessions"),
+                    _ => GetStr("ErrorMcpStartFailed"),
+                };
+                return new McpSettingsWindow.McpDialogStartOutcome(false, activationMsg);
+            }
+
+            var hostOptions = new McpHostOptions
+            {
+                Port = validatedPort,
+                ServerVersion = AppVersionReader.GetDisplayVersion(Assembly.GetExecutingAssembly()),
+            };
+
+            var host = new McpHost(
+                sessionsProvider: () => runGrant.GetAuthorizedSessions(sessionManager),
+                options: hostOptions);
+
+            try
+            {
+                await host.StartAsync();
+            }
+            catch (Exception ex)
+            {
+                runGrant.RevokeAll();
+                try
+                {
+                    await host.DisposeAsync();
+                }
+                catch
+                {
+                }
+
+                return new McpSettingsWindow.McpDialogStartOutcome(
+                    false,
+                    IsMcpPortBindingException(ex) ? GetStr("ErrorMcpPortInUse") : GetStr("ErrorMcpStartFailed"));
+            }
+
+            // Guard against diagnostic server stopping or app shutting down while MCP startup was in flight.
+            if (!ReferenceEquals(_server, activeServer)
+                || !activeServer.IsRunning
+                || _isShuttingDown
+                || !host.IsRunning
+                || string.IsNullOrWhiteSpace(host.Endpoint)
+                || string.IsNullOrWhiteSpace(host.Token))
+            {
+                runGrant.RevokeAll();
+                try
+                {
+                    await host.StopAsync();
+                    await host.DisposeAsync();
+                }
+                catch
+                {
+                }
+
+                var msg = (!ReferenceEquals(_server, activeServer) || !activeServer.IsRunning || _isShuttingDown)
+                    ? GetStr("ErrorMcpServerNotRunning")
+                    : GetStr("ErrorMcpStartFailed");
+                return new McpSettingsWindow.McpDialogStartOutcome(false, msg);
+            }
+
+            // Materialize initial anonymous MCP deviceId mappings immediately for the settings dialog.
+            _ = host.GetActiveDeviceIdMap();
+
+            Volatile.Write(ref _activeMcpRun, new ActiveMcpRun(runGrant, host));
+            _mcpConfiguredPort = host.Port > 0 ? host.Port : validatedPort;
+            SetCurrentAction(GetStr("StatusMcpStarted"));
+            return new McpSettingsWindow.McpDialogStartOutcome(true, null);
+        }
+        finally
+        {
+            _mcpLifecycleLock.Release();
+            UpdateServiceUiState();
+        }
+    }
+
+    private async Task StopMcpAsync()
+    {
+        await _mcpLifecycleLock.WaitAsync();
+        try
+        {
+            var run = Interlocked.Exchange(ref _activeMcpRun, null);
+            if (run is null)
+            {
+                return;
+            }
+
+            // Revoke the session grant first so concurrent MCP requests immediately see an empty set.
+            run.Grant.RevokeAll();
+            try
+            {
+                await run.Host.StopAsync();
+            }
+            catch
+            {
+                // Stopping MCP must never break diagnostic server shutdown or leak raw exceptions.
+            }
+            finally
+            {
+                try
+                {
+                    await run.Host.DisposeAsync();
+                }
+                catch
+                {
+                }
+
+                run.Grant.RevokeAll();
+            }
+
+            if (!_isShuttingDown && !_isTransitioningService)
+            {
+                SetCurrentAction(GetStr("StatusMcpStoppedAction"));
+            }
+        }
+        finally
+        {
+            _mcpLifecycleLock.Release();
+            UpdateServiceUiState();
+        }
+    }
+
+    private static bool IsMcpPortBindingException(Exception ex)
+    {
+        for (var current = ex; current is not null; current = current.InnerException)
+        {
+            if (current is SocketException { SocketErrorCode: SocketError.AddressAlreadyInUse or SocketError.AccessDenied })
+            {
+                return true;
+            }
+
+            if (string.Equals(current.GetType().Name, "AddressInUseException", StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void OnStorageSettingsClick(object sender, RoutedEventArgs e)
+    {
+        if ((_server is not null && _server.IsRunning)
+            || _isTransitioningService
+            || _isShuttingDown
+            || _isMigratingStorage
+            || _storageMigrationCompleted
+            || _trustedDeviceStore is null
+            || _storagePaths is null
+            || _storageInstanceLock is null)
+        {
+            return;
+        }
+
+        SetLastError(string.Empty);
+        _isMigratingStorage = true;
+        UpdateServiceUiState();
+        var shouldCloseApp = false;
+        try
+        {
+            shouldCloseApp = ShowStorageSettingsDialog(_storagePaths, _trustedDeviceStore, _storageInstanceLock);
+        }
+        finally
+        {
+            _isMigratingStorage = false;
+            if (!shouldCloseApp)
+            {
+                UpdateServiceUiState();
+            }
+        }
+
+        if (shouldCloseApp)
+        {
+            Close();
+        }
+    }
+
+    private bool ShowStorageSettingsDialog(
+        ServerStoragePaths currentPaths,
+        SqliteTrustedDeviceStore activeStore,
+        ServerStorageInstanceLock activeLock)
+    {
+        var dialog = new Window
+        {
+            Owner = this,
+            Icon = this.Icon,
+            Title = GetStr("DialogStorageTitle"),
+            Width = 620,
+            SizeToContent = SizeToContent.Height,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            ResizeMode = ResizeMode.NoResize,
+            Background = GetBrush("AppBackgroundBrush"),
+            Foreground = GetBrush("TextPrimaryBrush"),
+        };
+
+        var root = new StackPanel { Margin = new Thickness(16) };
+        root.Children.Add(new TextBlock
+        {
+            Text = GetStr("DialogStorageHint"),
+            Foreground = GetBrush("TextSecondaryBrush"),
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 14),
+        });
+
+        var (prefsTextBox, prefsBrowseButton) = CreateStorageDirectorySection(
+            root,
+            GetStr("LabelStoragePrefsDir"),
+            currentPaths.PreferencesDirectory,
+            ServerStoragePaths.PreferencesFileName,
+            dialog);
+
+        var (dbTextBox, dbBrowseButton) = CreateStorageDirectorySection(
+            root,
+            GetStr("LabelStorageDbDir"),
+            currentPaths.DatabaseDirectory,
+            ServerStoragePaths.DatabaseFileName,
+            dialog);
+
+        var statusText = new TextBlock
+        {
+            Foreground = GetBrush("TextSecondaryBrush"),
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 2, 0, 10),
+            Visibility = Visibility.Collapsed,
+        };
+        root.Children.Add(statusText);
+
+        var errorText = new TextBlock
+        {
+            Foreground = GetBrush("StatusErrorBrush"),
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 2, 0, 12),
+            Visibility = Visibility.Collapsed,
+        };
+        root.Children.Add(errorText);
+
+        var buttons = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+        };
+
+        var migratedAndClose = false;
+        var isBusy = false;
+
+        dialog.Closing += (_, args) =>
+        {
+            if (isBusy)
+            {
+                args.Cancel = true;
+            }
+        };
+
+        var applyButton = new Button
+        {
+            Content = GetStr("ActionStorageApplyAndClose"),
+            MinWidth = 110,
+            Padding = new Thickness(12, 5, 12, 5),
+            Margin = new Thickness(0, 0, 8, 0),
+            IsDefault = true,
+        };
+        var cancelButton = new Button
+        {
+            Content = GetStr("DialogCancel"),
+            MinWidth = 84,
+            Padding = new Thickness(10, 5, 10, 5),
+            IsCancel = true,
+        };
+
+        void SetDialogBusy(bool busy)
+        {
+            isBusy = busy;
+            applyButton.IsEnabled = !busy;
+            cancelButton.IsEnabled = !busy;
+            prefsTextBox.IsEnabled = !busy;
+            dbTextBox.IsEnabled = !busy;
+            prefsBrowseButton.IsEnabled = !busy;
+            dbBrowseButton.IsEnabled = !busy;
+            statusText.Text = busy ? GetStr("StatusStorageMigrating") : string.Empty;
+            statusText.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        applyButton.Click += async (_, _) =>
+        {
+            if (isBusy || _storageMigrationCompleted)
+            {
+                return;
+            }
+
+            errorText.Visibility = Visibility.Collapsed;
+            errorText.Text = string.Empty;
+
+            var targetPrefsDir = prefsTextBox.Text?.Trim() ?? string.Empty;
+            var targetDbDir = dbTextBox.Text?.Trim() ?? string.Empty;
+
+            var prefsUnchanged = TryPathsEqual(targetPrefsDir, currentPaths.PreferencesDirectory);
+            var dbUnchanged = TryPathsEqual(targetDbDir, currentPaths.DatabaseDirectory);
+            if (prefsUnchanged && dbUnchanged)
+            {
+                MessageBox.Show(
+                    dialog,
+                    GetStr("StorageNoChangesMessage"),
+                    GetStr("DialogStorageTitle"),
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
+                dialog.DialogResult = false;
+                return;
+            }
+
+            var targetPrefsPreview = BuildActualFilePathPreview(targetPrefsDir, ServerStoragePaths.PreferencesFileName);
+            var targetDbPreview = BuildActualFilePathPreview(targetDbDir, ServerStoragePaths.DatabaseFileName);
+            var confirmMessage = string.Format(
+                CultureInfo.CurrentCulture,
+                GetStr("ConfirmStorageMessage"),
+                targetPrefsPreview,
+                targetDbPreview);
+
+            var confirm = MessageBox.Show(
+                dialog,
+                confirmMessage,
+                GetStr("ConfirmStorageTitle"),
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question,
+                MessageBoxResult.No);
+
+            if (confirm != MessageBoxResult.Yes)
+            {
+                return;
+            }
+
+            var capturedPrefs = _preferences with { };
+            SetDialogBusy(true);
+            ServerStorageMigrationResult result;
+            try
+            {
+                result = await Task.Run(() => ServerStorageManager.MigrateStorage(
+                    currentPaths,
+                    targetPrefsDir,
+                    targetDbDir,
+                    activeStore,
+                    capturedPrefs,
+                    activeLock));
+            }
+            catch
+            {
+                result = new ServerStorageMigrationResult(
+                    Succeeded: false,
+                    Changed: false,
+                    Paths: null,
+                    ErrorCode: ServerStorageErrorCode.MigrationFailed,
+                    Message: string.Empty);
+            }
+
+            if (!result.Succeeded)
+            {
+                SetDialogBusy(false);
+                var localizedError = MapStorageErrorMessage(result.ErrorCode, isStartup: false);
+                errorText.Text = localizedError;
+                errorText.Visibility = Visibility.Visible;
+                SetLastError(localizedError);
+                return;
+            }
+
+            if (!result.Changed)
+            {
+                SetDialogBusy(false);
+                dialog.DialogResult = false;
+                return;
+            }
+
+            // Lock out any further writes to the old store/preferences immediately after migration succeeds.
+            _storageMigrationCompleted = true;
+            _trustedDeviceStore?.Dispose();
+            _trustedDeviceStore = null;
+
+            isBusy = false;
+            statusText.Visibility = Visibility.Collapsed;
+
+            MessageBox.Show(
+                dialog,
+                GetStr("StorageMigrationSuccessMessage"),
+                GetStr("DialogStorageTitle"),
+                MessageBoxButton.OK,
+                MessageBoxImage.Information);
+
+            migratedAndClose = true;
+            dialog.DialogResult = true;
+        };
+
+        buttons.Children.Add(applyButton);
+        buttons.Children.Add(cancelButton);
+        root.Children.Add(buttons);
+        dialog.Content = root;
+
+        _ = dialog.ShowDialog();
+        return migratedAndClose;
+    }
+
+    private (TextBox InputBox, Button BrowseButton) CreateStorageDirectorySection(
+        Panel container,
+        string labelText,
+        string trustedInitialDirectory,
+        string fixedFileName,
+        Window ownerDialog)
+    {
+        var card = new Border
+        {
+            Background = GetBrush("CardBackgroundBrush"),
+            BorderBrush = GetBrush("BorderSubtleBrush"),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(10),
+            Margin = new Thickness(0, 0, 0, 10),
+        };
+
+        var panel = new StackPanel();
+        panel.Children.Add(new TextBlock
+        {
+            Text = labelText,
+            FontWeight = FontWeights.SemiBold,
+            Margin = new Thickness(0, 0, 0, 6),
+        });
+
+        var inputRow = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
+        var browseButton = new Button
+        {
+            Content = GetStr("ActionBrowseFolder"),
+            Padding = new Thickness(10, 4, 10, 4),
+            Margin = new Thickness(8, 0, 0, 0),
+        };
+        DockPanel.SetDock(browseButton, Dock.Right);
+
+        var dirTextBox = new TextBox
+        {
+            Text = trustedInitialDirectory,
+            Padding = new Thickness(6, 4, 6, 4),
+            Background = GetBrush("SubtleSurfaceBrush"),
+            Foreground = GetBrush("TextPrimaryBrush"),
+            BorderBrush = GetBrush("BorderSubtleBrush"),
+            VerticalContentAlignment = VerticalAlignment.Center,
+        };
+
+        inputRow.Children.Add(browseButton);
+        inputRow.Children.Add(dirTextBox);
+        panel.Children.Add(inputRow);
+
+        panel.Children.Add(new TextBlock
+        {
+            Text = GetStr("LabelActualFilePath"),
+            Foreground = GetBrush("TextSecondaryBrush"),
+            FontSize = 11.5,
+            Margin = new Thickness(0, 0, 0, 2),
+        });
+
+        var previewBox = new TextBox
+        {
+            Text = BuildActualFilePathPreview(trustedInitialDirectory, fixedFileName),
+            IsReadOnly = true,
+            BorderThickness = new Thickness(0),
+            Background = Brushes.Transparent,
+            Foreground = GetBrush("TextSecondaryBrush"),
+            FontSize = 11.5,
+            TextWrapping = TextWrapping.Wrap,
+            MaxHeight = 44,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            Padding = new Thickness(0),
+        };
+        panel.Children.Add(previewBox);
+
+        dirTextBox.TextChanged += (_, _) =>
+        {
+            previewBox.Text = BuildActualFilePathPreview(dirTextBox.Text, fixedFileName);
+        };
+
+        browseButton.Click += (_, _) =>
+        {
+            var folderDialog = new OpenFolderDialog
+            {
+                Title = labelText,
+                Multiselect = false,
+            };
+
+            // Use only the already-validated local initial directory; never probe unvalidated user input.
+            if (!string.IsNullOrWhiteSpace(trustedInitialDirectory) && Directory.Exists(trustedInitialDirectory))
+            {
+                folderDialog.InitialDirectory = trustedInitialDirectory;
+            }
+
+            if (folderDialog.ShowDialog(ownerDialog) == true && !string.IsNullOrWhiteSpace(folderDialog.FolderName))
+            {
+                dirTextBox.Text = folderDialog.FolderName;
+            }
+        };
+
+        card.Child = panel;
+        container.Children.Add(card);
+        return (dirTextBox, browseButton);
+    }
+
+    private static string BuildActualFilePathPreview(string? directoryText, string fixedFileName)
+    {
+        var trimmed = directoryText?.Trim();
+        if (string.IsNullOrWhiteSpace(trimmed))
+        {
+            return fixedFileName;
+        }
+
+        try
+        {
+            return Path.Combine(trimmed, fixedFileName);
+        }
+        catch
+        {
+            return $"{trimmed}{Path.DirectorySeparatorChar}{fixedFileName}";
+        }
+    }
+
+    private static bool TryPathsEqual(string left, string right)
+    {
+        try
+        {
+            var trimmed = left?.Trim();
+            return !string.IsNullOrWhiteSpace(trimmed)
+                && Path.IsPathFullyQualified(trimmed)
+                && ServerStorageManager.PathsEqual(trimmed, right);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private string MapStorageErrorMessage(ServerStorageErrorCode errorCode, bool isStartup) =>
+        errorCode switch
+        {
+            ServerStorageErrorCode.InstanceLockConflict => GetStr("ErrorStorageInstanceLocked"),
+            ServerStorageErrorCode.MarkerCorrupted => GetStr("ErrorStorageMarkerCorrupted"),
+            ServerStorageErrorCode.MarkerMissing => GetStr("ErrorStorageMarkerMissing"),
+            ServerStorageErrorCode.CustomDatabaseMissing => GetStr("ErrorStorageCustomDbMissing"),
+            ServerStorageErrorCode.CustomDatabaseCorrupted => GetStr("ErrorStorageCustomDbCorrupted"),
+            ServerStorageErrorCode.CustomPreferencesMissing => GetStr("ErrorStorageCustomPrefsMissing"),
+            ServerStorageErrorCode.CustomPreferencesCorrupted => GetStr("ErrorStorageCustomPrefsCorrupted"),
+            ServerStorageErrorCode.NetworkPathNotAllowed => isStartup
+                ? GetStr("ErrorStorageMarkerCorrupted")
+                : GetStr("ErrorStorageNetworkPath"),
+            ServerStorageErrorCode.ReparsePointNotAllowed => isStartup
+                ? GetStr("ErrorStorageMarkerCorrupted")
+                : GetStr("ErrorStorageReparsePoint"),
+            ServerStorageErrorCode.InvalidPath => isStartup
+                ? GetStr("ErrorStorageMarkerCorrupted")
+                : GetStr("ErrorStorageInvalidPath"),
+            ServerStorageErrorCode.DirectoryNotWritable => GetStr("ErrorStorageNotWritable"),
+            ServerStorageErrorCode.TargetAlreadyExists => GetStr("ErrorStorageTargetExists"),
+            _ => isStartup
+                ? GetStr("ErrorDatabaseInitFailed")
+                : GetStr("ErrorStorageMigrationFailed"),
+        };
 
     private async void OnApprovePendingClick(object sender, RoutedEventArgs e)
     {
@@ -372,7 +1187,11 @@ public partial class MainWindow : Window
 
     private void OnServerSessionsChanged()
     {
-        Dispatcher.BeginInvoke(RefreshDeviceListAndDetails);
+        Dispatcher.BeginInvoke(() =>
+        {
+            RefreshDeviceListAndDetails();
+            _openMcpSettingsWindow?.NotifyServerSessionsChanged();
+        });
     }
 
     private void OnServerPendingApprovalsChanged()
@@ -507,23 +1326,61 @@ public partial class MainWindow : Window
         var hitItem = FindAncestor<ListBoxItem>(e.OriginalSource as DependencyObject);
         if (hitItem is not null)
         {
-            hitItem.IsSelected = true;
-            hitItem.Focus();
-            _rightClickHitValidItem = true;
+            if (!hitItem.IsSelected)
+            {
+                hitItem.IsSelected = true;
+            }
+
+            if (!hitItem.IsKeyboardFocusWithin)
+            {
+                hitItem.Focus();
+            }
         }
-        else
+    }
+
+    private void OnDeviceListContextMenuOpening(object sender, ContextMenuEventArgs e)
+    {
+        var isKeyboard = e.CursorLeft < 0 && e.CursorTop < 0;
+        string? hitClientKeyId = null;
+
+        if (!isKeyboard)
         {
-            _rightClickHitValidItem = false;
-            e.Handled = true;
+            var hitItem = FindAncestor<ListBoxItem>(e.OriginalSource as DependencyObject);
+            if (hitItem?.DataContext is DeviceListItem hitDevice)
+            {
+                hitClientKeyId = hitDevice.ClientKeyId;
+                if (!hitItem.IsSelected)
+                {
+                    hitItem.IsSelected = true;
+                }
+            }
         }
+
+        var selectedKeyId = (DeviceListBox.SelectedItem as DeviceListItem)?.ClientKeyId ?? _selectedClientKeyId;
+        var plan = _contextMenuCoordinator.PrepareOpen(
+            isKeyboard ? DeviceContextMenuOpenSource.Keyboard : DeviceContextMenuOpenSource.MouseRightClick,
+            hitClientKeyId,
+            selectedKeyId,
+            LoadAllManagedDevices(),
+            isServerRunning: _server is not null,
+            isRefreshingOverview: _isRefreshingOverview);
+
+        if (!plan.ShouldOpen)
+        {
+            e.Handled = true;
+            return;
+        }
+
+        ApplyDeviceContextMenuState(plan);
     }
 
     private void OnDeviceListDoubleClick(object sender, MouseButtonEventArgs e)
     {
-        if (FindAncestor<ListBoxItem>(e.OriginalSource as DependencyObject) is not null
-            && DeviceListBox.SelectedItem is DeviceListItem)
+        if (FindAncestor<ListBoxItem>(e.OriginalSource as DependencyObject) is { DataContext: DeviceListItem item })
         {
-            EditSelectedFriendlyName();
+            var target = LoadAllManagedDevices().FirstOrDefault(d =>
+                string.Equals(d.ClientKeyId, item.ClientKeyId, StringComparison.OrdinalIgnoreCase));
+            EditDeviceFriendlyName(target);
         }
     }
 
@@ -532,43 +1389,117 @@ public partial class MainWindow : Window
         if (e.Key == Key.F2 && DeviceListBox.SelectedItem is DeviceListItem)
         {
             e.Handled = true;
-            EditSelectedFriendlyName();
+            EditDeviceFriendlyName(GetSelectedManagedDevice());
         }
     }
 
     private void OnDeviceContextMenuOpened(object sender, RoutedEventArgs e)
     {
-        if (!_rightClickHitValidItem && sender is ContextMenu menu)
+        if (!_contextMenuCoordinator.TryMarkOpened())
         {
-            menu.IsOpen = false;
+            if (sender is ContextMenu menu)
+            {
+                menu.IsOpen = false;
+            }
+
             return;
         }
 
-        var device = GetSelectedManagedDevice();
-        if (device is null && sender is ContextMenu emptyMenu)
+        var targetKeyId = _contextMenuCoordinator.ActiveTarget?.ClientKeyId;
+        if (string.IsNullOrEmpty(targetKeyId))
         {
-            emptyMenu.IsOpen = false;
+            if (sender is ContextMenu menu)
+            {
+                menu.IsOpen = false;
+            }
+
             return;
         }
 
-        var isOnline = device?.IsOnline == true && _server is not null;
+        var liveDevices = LoadAllManagedDevices();
+        var canRename = _contextMenuCoordinator.ResolveMenuAction(DeviceMenuActionKind.Rename, liveDevices, _server is not null, _isRefreshingOverview).CanExecute;
+        var canCopyName = _contextMenuCoordinator.ResolveMenuAction(DeviceMenuActionKind.CopyRealName, liveDevices, _server is not null, _isRefreshingOverview).CanExecute;
+        var canCopyIp = _contextMenuCoordinator.ResolveMenuAction(DeviceMenuActionKind.CopyIp, liveDevices, _server is not null, _isRefreshingOverview).CanExecute;
+        var canRefresh = _contextMenuCoordinator.ResolveMenuAction(DeviceMenuActionKind.RefreshOverview, liveDevices, _server is not null, _isRefreshingOverview).CanExecute;
+        var canDisconnect = _contextMenuCoordinator.ResolveMenuAction(DeviceMenuActionKind.DisconnectSession, liveDevices, _server is not null, _isRefreshingOverview).CanExecute;
+        var canDelete = _contextMenuCoordinator.ResolveMenuAction(DeviceMenuActionKind.DeleteRevoke, liveDevices, _server is not null, _isRefreshingOverview).CanExecute;
 
-        MenuRenameItem.IsEnabled = device is not null;
-        MenuCopyRealNameItem.IsEnabled = device is not null;
-        MenuCopyIpItem.IsEnabled = device is not null;
-        MenuRefreshItem.IsEnabled = isOnline && !_isRefreshingOverview;
-        MenuDisconnectItem.IsEnabled = isOnline;
-        MenuDeleteRevokeItem.IsEnabled = device is not null;
+        if (!canRename && !canDelete && sender is ContextMenu staleMenu)
+        {
+            staleMenu.IsOpen = false;
+            return;
+        }
+
+        MenuRenameItem.IsEnabled = canRename;
+        MenuCopyRealNameItem.IsEnabled = canCopyName;
+        MenuCopyIpItem.IsEnabled = canCopyIp;
+        MenuRefreshItem.IsEnabled = canRefresh;
+        MenuDisconnectItem.IsEnabled = canDisconnect;
+        MenuDeleteRevokeItem.IsEnabled = canDelete;
+    }
+
+    private void OnDeviceContextMenuClosed(object sender, RoutedEventArgs e)
+    {
+        var closeResult = _contextMenuCoordinator.OnMenuClosed();
+        // Schedule at Background priority so WPF's queued MenuItem.Click (Normal/Input) runs first
+        // with the captured target intact before post-close cleanup and the single deferred rebind.
+        _ = Dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
+        {
+            _contextMenuCoordinator.CompleteCloseCycle(closeResult.ClosedGeneration);
+            if (closeResult.ShouldFlushDeferredRebind && !_contextMenuCoordinator.IsMenuOpen)
+            {
+                RefreshDeviceListAndDetails();
+            }
+        });
+    }
+
+    private void ApplyDeviceContextMenuState(DeviceContextMenuOpenPlan plan)
+    {
+        MenuRenameItem.IsEnabled = plan.CanRename;
+        MenuCopyRealNameItem.IsEnabled = plan.CanCopyRealName;
+        MenuCopyIpItem.IsEnabled = plan.CanCopyIp;
+        MenuRefreshItem.IsEnabled = plan.CanRefreshOverview;
+        MenuDisconnectItem.IsEnabled = plan.CanDisconnectSession;
+        MenuDeleteRevokeItem.IsEnabled = plan.CanDeleteRevoke;
+    }
+
+    private ManagedDeviceSnapshot? ResolveActionDevice(object sender, DeviceMenuActionKind action, out string? validatedSessionId)
+    {
+        validatedSessionId = null;
+        if (sender is MenuItem)
+        {
+            var resolution = _contextMenuCoordinator.ResolveMenuAction(
+                action,
+                LoadAllManagedDevices(),
+                isServerRunning: _server is not null,
+                isRefreshingOverview: _isRefreshingOverview);
+            if (!resolution.CanExecute)
+            {
+                return null;
+            }
+
+            validatedSessionId = resolution.ValidatedSessionId;
+            return resolution.Device;
+        }
+
+        var selected = GetSelectedManagedDevice();
+        validatedSessionId = selected?.ActiveSessionId;
+        return selected;
     }
 
     private void OnEditFriendlyNameClick(object sender, RoutedEventArgs e)
     {
-        EditSelectedFriendlyName();
+        var device = ResolveActionDevice(sender, DeviceMenuActionKind.Rename, out _);
+        EditDeviceFriendlyName(device);
     }
 
-    private void EditSelectedFriendlyName()
+    private void EditDeviceFriendlyName(ManagedDeviceSnapshot? device)
     {
-        var device = GetSelectedManagedDevice();
+        if (_isMigratingStorage || _storageMigrationCompleted)
+        {
+            return;
+        }
+
         if (device is null || _trustedDeviceStore is null)
         {
             return;
@@ -674,7 +1605,7 @@ public partial class MainWindow : Window
 
     private void OnCopyRealNameClick(object sender, RoutedEventArgs e)
     {
-        var device = GetSelectedManagedDevice();
+        var device = ResolveActionDevice(sender, DeviceMenuActionKind.CopyRealName, out _);
         if (device is not null && !string.IsNullOrWhiteSpace(device.ComputerName))
         {
             Clipboard.SetText(device.ComputerName);
@@ -684,7 +1615,7 @@ public partial class MainWindow : Window
 
     private void OnCopyIpClick(object sender, RoutedEventArgs e)
     {
-        var device = GetSelectedManagedDevice();
+        var device = ResolveActionDevice(sender, DeviceMenuActionKind.CopyIp, out _);
         if (device is not null && !string.IsNullOrWhiteSpace(device.LastIp))
         {
             Clipboard.SetText(device.LastIp);
@@ -695,13 +1626,12 @@ public partial class MainWindow : Window
     private async void OnRefreshOverviewClick(object sender, RoutedEventArgs e)
     {
         var server = _server;
-        var device = GetSelectedManagedDevice();
-        if (server is null || device is null || !device.IsOnline || string.IsNullOrEmpty(device.ActiveSessionId) || _isRefreshingOverview)
+        var device = ResolveActionDevice(sender, DeviceMenuActionKind.RefreshOverview, out var sessionId);
+        if (server is null || device is null || !device.IsOnline || string.IsNullOrEmpty(sessionId) || _isRefreshingOverview)
         {
             return;
         }
 
-        var sessionId = device.ActiveSessionId;
         var session = server.SessionManager.GetSession(sessionId);
         if (session is null || session.State != SessionState.Connected)
         {
@@ -742,21 +1672,32 @@ public partial class MainWindow : Window
     private async void OnDisconnectSessionClick(object sender, RoutedEventArgs e)
     {
         var server = _server;
-        var device = GetSelectedManagedDevice();
-        if (server is null || device is null || string.IsNullOrEmpty(device.ActiveSessionId))
+        var device = ResolveActionDevice(sender, DeviceMenuActionKind.DisconnectSession, out var sessionId);
+        if (server is null || device is null || !device.IsOnline || string.IsNullOrEmpty(sessionId))
         {
             return;
         }
 
-        _selectionGuard.NotifyDisconnected(device.ActiveSessionId);
-        await server.DisconnectSessionAsync(device.ActiveSessionId);
+        var session = server.SessionManager.GetSession(sessionId);
+        if (session is null || session.State != SessionState.Connected)
+        {
+            return;
+        }
+
+        _selectionGuard.NotifyDisconnected(sessionId);
+        await server.DisconnectSessionAsync(sessionId);
         SetCurrentAction(GetStr("StatusActionDisconnected"));
         RefreshDeviceListAndDetails();
     }
 
     private async void OnDeleteRevokeDeviceClick(object sender, RoutedEventArgs e)
     {
-        var device = GetSelectedManagedDevice();
+        if (_isMigratingStorage || _storageMigrationCompleted)
+        {
+            return;
+        }
+
+        var device = ResolveActionDevice(sender, DeviceMenuActionKind.DeleteRevoke, out _);
         if (device is null || _trustedDeviceStore is null)
         {
             return;
@@ -810,8 +1751,12 @@ public partial class MainWindow : Window
             }
 
             SetLastError(string.Empty);
-            _selectedClientKeyId = null;
-            _selectionGuard.Select(null);
+            if (string.Equals(_selectedClientKeyId, device.ClientKeyId, StringComparison.OrdinalIgnoreCase))
+            {
+                _selectedClientKeyId = null;
+                _selectionGuard.Select(null);
+            }
+
             SetCurrentAction(GetStr("StatusActionRevoked"));
             RefreshDeviceListAndDetails();
         }
@@ -876,6 +1821,14 @@ public partial class MainWindow : Window
         var offlineCount = allDevices.Count - onlineCount;
         OnlineCountTextBlock.Text = onlineCount.ToString(CultureInfo.InvariantCulture);
         OfflineCountTextBlock.Text = offlineCount.ToString(CultureInfo.InvariantCulture);
+
+        // Defer destructive ItemsSource rebind while the device context menu is open so WPF does not
+        // destroy the active ListBoxItem container and dismiss the popup; flushed once on menu close.
+        if (!_contextMenuCoordinator.ShouldRebindListNow())
+        {
+            RenderSelectedDeviceDetails();
+            return;
+        }
 
         var query = SearchTextBox.Text?.Trim();
         var filtered = string.IsNullOrEmpty(query)
@@ -980,13 +1933,16 @@ public partial class MainWindow : Window
         DeleteRevokeButton.IsEnabled = true;
 
         var ov = device.LatestOverview;
+        var diag = ov?.Diagnostics;
         DetailFriendlyName.Text = string.IsNullOrWhiteSpace(device.FriendlyName)
             ? GetStr("FieldNotSet")
             : device.FriendlyName;
         DetailComputerName.Text = ov is not null ? FormatField(ov.ComputerName) : device.ComputerName;
         DetailClientKeyId.Text = SpkiFingerprint.FormatForDisplay(device.ClientKeyId);
         DetailRemoteAddress.Text = device.LastIp;
-        DetailReadOnlyScope.Text = GetStr("ScopeBasicOverview");
+        DetailReadOnlyScope.Text = diag is not null
+            ? GetStr("ScopeBasicAndExtendedDiagnostics")
+            : GetStr("ScopeBasicOverview");
         DetailWindowsVersion.Text = ov is not null ? FormatField(ov.WindowsVersion) : GetStr("FieldUnavailablePrefix");
         DetailWindowsBuild.Text = ov is not null ? FormatField(ov.WindowsBuild) : GetStr("FieldUnavailablePrefix");
         DetailOsArchitecture.Text = ov is not null ? FormatField(ov.OsArchitecture) : GetStr("FieldUnavailablePrefix");
@@ -1000,6 +1956,199 @@ public partial class MainWindow : Window
         DetailReceivedAt.Text = device.LastReceivedAtUtc.HasValue
             ? device.LastReceivedAtUtc.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)
             : GetStr("FieldUnavailablePrefix");
+
+        DetailDiagCpu.Text = FormatDiagCpuSummary(ov);
+        DetailDiagMemory.Text = FormatDiagMemorySummary(ov);
+        DetailDiagSystemDrive.Text = FormatDiagSystemDriveSummary(ov);
+        DetailDiagSystemEvents.Text = FormatDiagEventSummary(ov, diag?.SystemEvents);
+        DetailDiagApplicationEvents.Text = FormatDiagEventSummary(ov, diag?.ApplicationEvents);
+    }
+
+    private string FormatDiagCpuSummary(SystemOverview? overview)
+    {
+        if (overview is null)
+        {
+            return GetStr("FieldUnavailablePrefix");
+        }
+
+        var diag = overview.Diagnostics;
+        if (diag is null)
+        {
+            return GetStr("FieldDiagnosticsNotIncluded");
+        }
+
+        var field = diag.CpuUsage;
+        if (field is null)
+        {
+            return GetStr("FieldUnavailablePrefix");
+        }
+
+        if (!field.IsAvailable)
+        {
+            return FormatDiagnosticsUnavailable(field.Status);
+        }
+
+        if (field.Value is not { } cpu
+            || double.IsNaN(cpu.UsagePercent)
+            || double.IsInfinity(cpu.UsagePercent)
+            || cpu.UsagePercent < 0)
+        {
+            return GetStr("FieldUnavailablePrefix");
+        }
+
+        return cpu.SampleDurationMs > 0
+            ? string.Create(CultureInfo.CurrentCulture, $"{cpu.UsagePercent:F1}% ({cpu.SampleDurationMs} ms)")
+            : string.Create(CultureInfo.CurrentCulture, $"{cpu.UsagePercent:F1}%");
+    }
+
+    private string FormatDiagMemorySummary(SystemOverview? overview)
+    {
+        if (overview is null)
+        {
+            return GetStr("FieldUnavailablePrefix");
+        }
+
+        var diag = overview.Diagnostics;
+        if (diag is null)
+        {
+            return GetStr("FieldDiagnosticsNotIncluded");
+        }
+
+        var field = diag.PhysicalMemory;
+        if (field is null)
+        {
+            return GetStr("FieldUnavailablePrefix");
+        }
+
+        if (!field.IsAvailable)
+        {
+            return FormatDiagnosticsUnavailable(field.Status);
+        }
+
+        return field.Value is { TotalBytes: > 0, AvailableBytes: >= 0 } mem && mem.AvailableBytes <= mem.TotalBytes
+            ? FormatCapacityAvailableTotal(mem.AvailableBytes, mem.TotalBytes)
+            : GetStr("FieldUnavailablePrefix");
+    }
+
+    private string FormatDiagSystemDriveSummary(SystemOverview? overview)
+    {
+        if (overview is null)
+        {
+            return GetStr("FieldUnavailablePrefix");
+        }
+
+        var diag = overview.Diagnostics;
+        if (diag is null)
+        {
+            return GetStr("FieldDiagnosticsNotIncluded");
+        }
+
+        var field = diag.SystemDrive;
+        if (field is null)
+        {
+            return GetStr("FieldUnavailablePrefix");
+        }
+
+        if (!field.IsAvailable)
+        {
+            return FormatDiagnosticsUnavailable(field.Status);
+        }
+
+        return field.Value is { TotalBytes: > 0, AvailableBytes: >= 0 } drive && drive.AvailableBytes <= drive.TotalBytes
+            ? FormatCapacityAvailableTotal(drive.AvailableBytes, drive.TotalBytes)
+            : GetStr("FieldUnavailablePrefix");
+    }
+
+    private string FormatDiagEventSummary(SystemOverview? overview, OverviewField<EventLogChannelSummary?>? field)
+    {
+        if (overview is null)
+        {
+            return GetStr("FieldUnavailablePrefix");
+        }
+
+        if (overview.Diagnostics is null)
+        {
+            return GetStr("FieldDiagnosticsNotIncluded");
+        }
+
+        if (field is null)
+        {
+            return GetStr("FieldUnavailablePrefix");
+        }
+
+        if (!field.IsAvailable)
+        {
+            return FormatDiagnosticsUnavailable(field.Status);
+        }
+
+        if (field.Value is not { LookbackHours: > 0, CriticalCount: >= 0, ErrorCount: >= 0, WarningCount: >= 0 } events)
+        {
+            return GetStr("FieldUnavailablePrefix");
+        }
+
+        var summary = string.Format(
+            CultureInfo.CurrentCulture,
+            GetStr("DiagEventsSummaryFormat"),
+            events.LookbackHours,
+            events.CriticalCount,
+            events.ErrorCount,
+            events.WarningCount);
+
+        return events.Truncated
+            ? summary + GetStr("DiagEventsTruncatedSuffix")
+            : summary;
+    }
+
+    private string FormatCapacityAvailableTotal(long availableBytes, long totalBytes) =>
+        string.Format(
+            CultureInfo.CurrentCulture,
+            GetStr("DiagCapacityAvailableTotalFormat"),
+            FormatByteSize(availableBytes),
+            FormatByteSize(totalBytes));
+
+    private static string FormatByteSize(long bytes)
+    {
+        const double KB = 1024d;
+        const double MB = KB * 1024d;
+        const double GB = MB * 1024d;
+        const double TB = GB * 1024d;
+
+        if (bytes >= TB)
+        {
+            return string.Create(CultureInfo.CurrentCulture, $"{bytes / TB:F2} TB");
+        }
+
+        if (bytes >= GB)
+        {
+            return string.Create(CultureInfo.CurrentCulture, $"{bytes / GB:F1} GB");
+        }
+
+        if (bytes >= MB)
+        {
+            return string.Create(CultureInfo.CurrentCulture, $"{bytes / MB:F1} MB");
+        }
+
+        if (bytes >= KB)
+        {
+            return string.Create(CultureInfo.CurrentCulture, $"{bytes / KB:F0} KB");
+        }
+
+        return string.Create(CultureInfo.CurrentCulture, $"{bytes} B");
+    }
+
+    private string FormatDiagnosticsUnavailable(FieldAvailabilityStatus status)
+    {
+        var statusText = status switch
+        {
+            FieldAvailabilityStatus.RestrictedByPolicy => GetStr("ReasonRestrictedByPolicy"),
+            FieldAvailabilityStatus.InsufficientPermissions => GetStr("ReasonInsufficientPermissions"),
+            FieldAvailabilityStatus.TimedOut => GetStr("ReasonTimedOut"),
+            FieldAvailabilityStatus.Unavailable => GetStr("ReasonUnavailable"),
+            _ => GetStr("ReasonUnknownError"),
+        };
+
+        // Never surface raw reason codes or exception details for extended diagnostics fields.
+        return $"{GetStr("FieldUnavailablePrefix")} ({statusText})";
     }
 
     private string FormatField(OverviewField<string> field)
@@ -1041,13 +2190,37 @@ public partial class MainWindow : Window
     private void UpdateServiceUiState()
     {
         var running = _server is not null && _server.IsRunning;
+        var canModifyStorage = !running
+            && !_isTransitioningService
+            && !_isShuttingDown
+            && !_isMigratingStorage
+            && !_storageMigrationCompleted
+            && _trustedDeviceStore is not null
+            && _storagePaths is not null;
 
         StartStopButton.Content = running ? GetStr("ActionStopService") : GetStr("ActionStartService");
+        StartStopButton.IsEnabled = !_isTransitioningService
+            && !_isShuttingDown
+            && !_isMigratingStorage
+            && !_storageMigrationCompleted
+            && _trustedDeviceStore is not null;
         ServiceStatusText.Text = running ? GetStr("ServiceStatusRunning") : GetStr("ServiceStatusStopped");
         ServiceStatusBadge.Background = GetBrush(running ? "StatusOnlineBrush" : "StatusNeutralBrush");
 
-        BindAddressComboBox.IsEnabled = !running && _trustedDeviceStore is not null;
-        PortTextBox.IsEnabled = !running && _trustedDeviceStore is not null;
+        BindAddressComboBox.IsEnabled = canModifyStorage;
+        PortTextBox.IsEnabled = canModifyStorage;
+        StorageSettingsButton.IsEnabled = canModifyStorage;
+
+        var canOpenMcp = running
+            && !_isTransitioningService
+            && !_isShuttingDown
+            && !_isMigratingStorage
+            && !_storageMigrationCompleted;
+        McpSettingsButton.IsEnabled = canOpenMcp;
+
+        var mcpRunning = IsMcpRunning();
+        McpStatusText.Text = mcpRunning ? GetStr("McpStatusRunning") : GetStr("McpStatusStopped");
+        McpStatusBadge.Background = GetBrush(mcpRunning ? "StatusOnlineBrush" : "StatusNeutralBrush");
     }
 
     private void SetCurrentAction(string text) => CurrentActionTextBlock.Text = text;
@@ -1064,18 +2237,20 @@ public partial class MainWindow : Window
         }
 
         e.Cancel = true;
-        if (_isShuttingDown)
+        if (_isShuttingDown || _isMigratingStorage)
         {
             return;
         }
 
         _isShuttingDown = true;
+        UpdateServiceUiState();
         IsEnabled = false;
         _uiTimer.Stop();
         _uiTimer.Tick -= OnUiTimerTick;
 
         try
         {
+            await StopMcpAsync();
             if (_server is not null)
             {
                 await StopServerAsync();
@@ -1087,6 +2262,8 @@ public partial class MainWindow : Window
             _trustedDeviceStore = null;
             _serverIdentityCert?.Dispose();
             _serverIdentityCert = null;
+            _storageInstanceLock?.Dispose();
+            _storageInstanceLock = null;
             _shutdownCompleted = true;
             _ = Dispatcher.BeginInvoke(new Action(Close));
         }
@@ -1101,7 +2278,9 @@ public partial class MainWindow : Window
                 return match;
             }
 
-            current = VisualTreeHelper.GetParent(current);
+            current = current is Visual or System.Windows.Media.Media3D.Visual3D
+                ? VisualTreeHelper.GetParent(current)
+                : LogicalTreeHelper.GetParent(current);
         }
 
         return null;
@@ -1123,6 +2302,8 @@ public partial class MainWindow : Window
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool FlashWindowEx(ref FLASHWINFO pwfi);
+
+    private sealed record ActiveMcpRun(McpSessionGrant Grant, McpHost Host);
 
     private sealed record EnumChoice<T>(T Value, string Label);
 

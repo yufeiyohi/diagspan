@@ -14,25 +14,28 @@ namespace DiagSpan.Core.Tests;
 public sealed class V2_ProtocolAndMigrationTests
 {
     [Fact]
-    public void ProtocolConstants_CurrentVersion_MustBeV2()
+    public void ProtocolConstants_CurrentVersion_MustBeV3()
     {
-        Assert.Equal(2, ProtocolConstants.CurrentVersion);
+        Assert.Equal(3, ProtocolConstants.CurrentVersion);
     }
 
     [Fact]
-    public async Task ReadEnvelopeAsync_RejectsLegacyV1Frame()
+    public async Task ReadEnvelopeAsync_RejectsLegacyV1AndV2Frames()
     {
-        const string legacyV1Json = """{"Version":1,"Type":1,"Payload":{}}""";
-        var payload = Encoding.UTF8.GetBytes(legacyV1Json);
-        var buffer = new byte[ProtocolConstants.LengthPrefixBytes + payload.Length];
-        BinaryPrimitives.WriteInt32BigEndian(buffer, payload.Length);
-        Buffer.BlockCopy(payload, 0, buffer, ProtocolConstants.LengthPrefixBytes, payload.Length);
+        foreach (var legacyVersion in new[] { 1, 2 })
+        {
+            var legacyJson = $$$"""{"Version":{{{legacyVersion}}},"Type":1,"Payload":{}}""";
+            var payload = Encoding.UTF8.GetBytes(legacyJson);
+            var buffer = new byte[ProtocolConstants.LengthPrefixBytes + payload.Length];
+            BinaryPrimitives.WriteInt32BigEndian(buffer, payload.Length);
+            Buffer.BlockCopy(payload, 0, buffer, ProtocolConstants.LengthPrefixBytes, payload.Length);
 
-        await using var stream = new MemoryStream(buffer);
+            await using var stream = new MemoryStream(buffer);
 
-        var ex = await Assert.ThrowsAsync<ProtocolException>(
-            () => BoundedMessageFramer.ReadEnvelopeAsync(stream, TimeSpan.FromSeconds(2), CancellationToken.None));
+            var ex = await Assert.ThrowsAsync<ProtocolException>(
+                () => BoundedMessageFramer.ReadEnvelopeAsync(stream, TimeSpan.FromSeconds(2), CancellationToken.None));
 
-        Assert.Equal(SafeErrorCategory.ProtocolViolation, ex.ErrorCategory);
+            Assert.Equal(SafeErrorCategory.ProtocolViolation, ex.ErrorCategory);
+        }
     }
 }
