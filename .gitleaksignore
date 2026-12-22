@@ -1,0 +1,20 @@
+# Verified Gitleaks false positives: WPF resource identifiers (x:Key names only, no secrets)
+4cf7208270f26c31c8ba5e0a26e4c80adac32be3:src/DiagSpan.Server/Resources/Strings.en-US.xaml:generic-api-key:194
+4cf7208270f26c31c8ba5e0a26e4c80adac32be3:src/DiagSpan.Server/Resources/Strings.en-US.xaml:generic-api-key:196
+4cf7208270f26c31c8ba5e0a26e4c80adac32be3:src/DiagSpan.Server/Resources/Strings.en-US.xaml:generic-api-key:197
+4cf7208270f26c31c8ba5e0a26e4c80adac32be3:src/DiagSpan.Server/Resources/Strings.en-US.xaml:generic-api-key:198
+4cf7208270f26c31c8ba5e0a26e4c80adac32be3:src/DiagSpan.Server/Resources/Strings.en-US.xaml:generic-api-key:199
+4cf7208270f26c31c8ba5e0a26e4c80adac32be3:src/DiagSpan.Server/Resources/Strings.en-US.xaml:generic-api-key:200
+4cf7208270f26c31c8ba5e0a26e4c80adac32be3:src/DiagSpan.Server/Resources/Strings.en-US.xaml:generic-api-key:201
+
+# Verified Gitleaks false positives: WPF resource identifiers (x:Key names only, no secrets)
+4cf7208270f26c31c8ba5e0a26e4c80adac32be3:src/DiagSpan.Server/Resources/Strings.zh-CN.xaml:generic-api-key:194
+4cf7208270f26c31c8ba5e0a26e4c80adac32be3:src/DiagSpan.Server/Resources/Strings.zh-CN.xaml:generic-api-key:196
+4cf7208270f26c31c8ba5e0a26e4c80adac32be3:src/DiagSpan.Server/Resources/Strings.zh-CN.xaml:generic-api-key:197
+4cf7208270f26c31c8ba5e0a26e4c80adac32be3:src/DiagSpan.Server/Resources/Strings.zh-CN.xaml:generic-api-key:198
+4cf7208270f26c31c8ba5e0a26e4c80adac32be3:src/DiagSpan.Server/Resources/Strings.zh-CN.xaml:generic-api-key:199
+4cf7208270f26c31c8ba5e0a26e4c80adac32be3:src/DiagSpan.Server/Resources/Strings.zh-CN.xaml:generic-api-key:200
+4cf7208270f26c31c8ba5e0a26e4c80adac32be3:src/DiagSpan.Server/Resources/Strings.zh-CN.xaml:generic-api-key:201
+
+# Verified Gitleaks false positive: repeated hexadecimal loopback fixture in unit test
+4cf7208270f26c31c8ba5e0a26e4c80adac32be3:tests/DiagSpan.Core.Tests/McpUtilityTests.cs:generic-api-key:406
