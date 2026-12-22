@@ -25,10 +25,11 @@ public sealed record McpGrantActivationResult(
     IReadOnlyCollection<string> GrantedSessionIds);
 
 /// <summary>
-/// Manages per-run, explicit session-ID-scoped read-only authorization for the local MCP endpoint.
+/// Manages per-run, explicit session-ID-scoped read-only authorization for the MCP endpoint.
 /// Grants are strictly bound to selected live, unexpired session IDs whose clients explicitly opted
-/// into extended diagnostics / AI sharing (<c>LatestOverview?.Diagnostics is not null</c>). Grants
-/// are re-verified on every read and never inherit across offline/reconnect cycles or device trust.
+/// into extended diagnostics / AI sharing (<c>LatestOverview?.Diagnostics is not null</c>), and in
+/// remote mode additionally require per-connection remote MCP consent (<c>LatestOverview.RemoteMcpConsent</c>).
+/// Grants are re-verified on every read and never inherit across offline/reconnect cycles or device trust.
 /// </summary>
 public sealed class McpSessionGrant
 {
@@ -38,13 +39,17 @@ public sealed class McpSessionGrant
 
     private readonly object _sync = new();
     private readonly TimeProvider _timeProvider;
+    private readonly bool _requireRemoteConsent;
     private bool _isActive;
-    private FrozenSet<string> _grantedSessionIds = FrozenSet<string>.Empty;
+    private FrozenDictionary<string, long> _grantedSessionGenerations = FrozenDictionary<string, long>.Empty;
 
-    public McpSessionGrant(TimeProvider? timeProvider = null)
+    public McpSessionGrant(TimeProvider? timeProvider = null, bool requireRemoteConsent = false)
     {
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _requireRemoteConsent = requireRemoteConsent;
     }
+
+    public bool RequireRemoteConsent => _requireRemoteConsent;
 
     public bool IsActive
     {
@@ -63,26 +68,39 @@ public sealed class McpSessionGrant
         {
             lock (_sync)
             {
-                return _grantedSessionIds;
+                return _grantedSessionGenerations.Keys;
             }
         }
     }
 
     public static bool IsEligibleForMcp(DeviceSessionSnapshot? snapshot, DateTimeOffset nowUtc)
+        => IsEligibleForMcp(snapshot, nowUtc, requireRemoteConsent: false);
+
+    public static bool IsEligibleForMcp(
+        DeviceSessionSnapshot? snapshot,
+        DateTimeOffset nowUtc,
+        bool requireRemoteConsent)
         => snapshot is not null
             && !string.IsNullOrWhiteSpace(snapshot.SessionId)
             && snapshot.State == SessionState.Connected
             && snapshot.EndReason == SessionEndReason.None
             && snapshot.OfflineSinceUtc is null
             && nowUtc < snapshot.ExpiresAtUtc
-            && snapshot.LatestOverview is { Diagnostics: not null };
+            && snapshot.LatestOverview is { Diagnostics: not null }
+            && (!requireRemoteConsent || snapshot.LatestOverview.RemoteMcpConsent);
 
     public bool IsEligibleForMcp(DeviceSessionSnapshot? snapshot)
-        => IsEligibleForMcp(snapshot, _timeProvider.GetUtcNow());
+        => IsEligibleForMcp(snapshot, _timeProvider.GetUtcNow(), _requireRemoteConsent);
 
     public static IReadOnlyList<DeviceSessionSnapshot> GetSelectableOnlineSessions(
         IReadOnlyList<DeviceSessionSnapshot> currentSessions,
         DateTimeOffset nowUtc)
+        => GetSelectableOnlineSessions(currentSessions, nowUtc, requireRemoteConsent: false);
+
+    public static IReadOnlyList<DeviceSessionSnapshot> GetSelectableOnlineSessions(
+        IReadOnlyList<DeviceSessionSnapshot> currentSessions,
+        DateTimeOffset nowUtc,
+        bool requireRemoteConsent)
     {
         ArgumentNullException.ThrowIfNull(currentSessions);
 
@@ -95,7 +113,7 @@ public sealed class McpSessionGrant
         var selectable = new List<DeviceSessionSnapshot>();
         foreach (var session in currentSessions)
         {
-            if (IsEligibleForMcp(session, nowUtc) && seen.Add(session!.SessionId))
+            if (IsEligibleForMcp(session, nowUtc, requireRemoteConsent) && seen.Add(session!.SessionId))
             {
                 selectable.Add(session);
             }
@@ -107,7 +125,7 @@ public sealed class McpSessionGrant
 
     public IReadOnlyList<DeviceSessionSnapshot> GetSelectableOnlineSessions(
         IReadOnlyList<DeviceSessionSnapshot> currentSessions)
-        => GetSelectableOnlineSessions(currentSessions, _timeProvider.GetUtcNow());
+        => GetSelectableOnlineSessions(currentSessions, _timeProvider.GetUtcNow(), _requireRemoteConsent);
 
     public McpGrantActivationResult Activate(
         IEnumerable<string>? selectedSessionIds,
@@ -128,7 +146,7 @@ public sealed class McpSessionGrant
                 return new McpGrantActivationResult(
                     Succeeded: false,
                     Error: McpGrantActivationError.AlreadyActive,
-                    GrantedSessionIds: _grantedSessionIds);
+                    GrantedSessionIds: _grantedSessionGenerations.Keys);
             }
 
             if (selectedSessionIds is null)
@@ -156,18 +174,18 @@ public sealed class McpSessionGrant
                     GrantedSessionIds: FrozenSet<string>.Empty);
             }
 
-            var eligibleIds = new HashSet<string>(StringComparer.Ordinal);
+            var eligibleGenerations = new Dictionary<string, long>(StringComparer.Ordinal);
             foreach (var session in currentSessions)
             {
                 if (session is not null
                     && requestedIds.Contains(session.SessionId)
-                    && IsEligibleForMcp(session, nowUtc))
+                    && IsEligibleForMcp(session, nowUtc, _requireRemoteConsent))
                 {
-                    eligibleIds.Add(session.SessionId);
+                    eligibleGenerations.TryAdd(session.SessionId, session.ConnectionGeneration);
                 }
             }
 
-            if (eligibleIds.Count == 0)
+            if (eligibleGenerations.Count == 0)
             {
                 return new McpGrantActivationResult(
                     Succeeded: false,
@@ -175,13 +193,13 @@ public sealed class McpSessionGrant
                     GrantedSessionIds: FrozenSet<string>.Empty);
             }
 
-            _grantedSessionIds = eligibleIds.ToFrozenSet(StringComparer.Ordinal);
+            _grantedSessionGenerations = eligibleGenerations.ToFrozenDictionary(StringComparer.Ordinal);
             _isActive = true;
 
             return new McpGrantActivationResult(
                 Succeeded: true,
                 Error: McpGrantActivationError.None,
-                GrantedSessionIds: _grantedSessionIds);
+                GrantedSessionIds: _grantedSessionGenerations.Keys);
         }
     }
 
@@ -194,7 +212,7 @@ public sealed class McpSessionGrant
 
         lock (_sync)
         {
-            return _isActive && _grantedSessionIds.Contains(sessionId.Trim());
+            return _isActive && _grantedSessionGenerations.ContainsKey(sessionId.Trim());
         }
     }
 
@@ -260,7 +278,7 @@ public sealed class McpSessionGrant
 
         var normalizedId = sessionId.Trim();
         var (isActive, granted) = SnapshotState();
-        if (!isActive || !granted.Contains(normalizedId))
+        if (!isActive || !granted.ContainsKey(normalizedId))
         {
             return null;
         }
@@ -289,7 +307,7 @@ public sealed class McpSessionGrant
 
         var normalizedId = sessionId.Trim();
         var (isActive, granted) = SnapshotState();
-        if (!isActive || !granted.Contains(normalizedId))
+        if (!isActive || !granted.ContainsKey(normalizedId))
         {
             return null;
         }
@@ -303,7 +321,7 @@ public sealed class McpSessionGrant
         lock (_sync)
         {
             _isActive = false;
-            _grantedSessionIds = FrozenSet<string>.Empty;
+            _grantedSessionGenerations = FrozenDictionary<string, long>.Empty;
         }
     }
 
@@ -358,20 +376,21 @@ public sealed class McpSessionGrant
         return trimmed.Length > 12 ? trimmed[..12] : trimmed;
     }
 
-    private (bool IsActive, FrozenSet<string> Granted) SnapshotState()
+    private (bool IsActive, FrozenDictionary<string, long> GrantedGenerations) SnapshotState()
     {
         lock (_sync)
         {
-            return (_isActive, _grantedSessionIds);
+            return (_isActive, _grantedSessionGenerations);
         }
     }
 
-    private static bool IsSnapshotAuthorized(
+    private bool IsSnapshotAuthorized(
         DeviceSessionSnapshot? snapshot,
-        FrozenSet<string> grantedSessionIds,
+        FrozenDictionary<string, long> grantedSessionGenerations,
         DateTimeOffset nowUtc)
-        => IsEligibleForMcp(snapshot, nowUtc)
-            && grantedSessionIds.Contains(snapshot!.SessionId);
+        => IsEligibleForMcp(snapshot, nowUtc, _requireRemoteConsent)
+            && grantedSessionGenerations.TryGetValue(snapshot!.SessionId, out var grantedGeneration)
+            && snapshot.ConnectionGeneration == grantedGeneration;
 
     private static void SortDeterministic(List<DeviceSessionSnapshot> sessions)
     {

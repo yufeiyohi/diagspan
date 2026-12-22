@@ -30,6 +30,7 @@ public partial class MainWindow : Window
     private WindowsSystemOverviewCollector? _activeCollector;
     private DiagSpanTlsClient? _client;
     private bool _activeSessionIncludesDiagnostics;
+    private bool _activeSessionAllowsRemoteMcp;
     private Action<SessionState, string>? _clientStateHandler;
     private CancellationTokenSource? _reconnectCts;
     private Forms.NotifyIcon? _trayIcon;
@@ -255,6 +256,29 @@ public partial class MainWindow : Window
         ClientEnvironmentServices.SavePreferences(_preferences);
     }
 
+    private void OnExtendedDiagnosticsCheckChanged(object sender, RoutedEventArgs e)
+    {
+        if (_isInitializing)
+        {
+            return;
+        }
+
+        SyncConsentCheckBoxState(IsConsentEditableNow());
+    }
+
+    private void OnRemoteMcpConsentCheckChanged(object sender, RoutedEventArgs e)
+    {
+        if (_isInitializing)
+        {
+            return;
+        }
+
+        if (EnableExtendedDiagnosticsCheckBox.IsChecked != true && AllowRemoteMcpCheckBox.IsChecked == true)
+        {
+            AllowRemoteMcpCheckBox.IsChecked = false;
+        }
+    }
+
     private void OnResetServerPinClick(object sender, RoutedEventArgs e)
     {
         ErrorTextBlock.Text = string.Empty;
@@ -356,15 +380,22 @@ public partial class MainWindow : Window
         }
 
         var includeExtendedDiagnostics = EnableExtendedDiagnosticsCheckBox.IsChecked == true;
+        var allowRemoteMcp = includeExtendedDiagnostics && AllowRemoteMcpCheckBox.IsChecked == true;
+        if (!includeExtendedDiagnostics && AllowRemoteMcpCheckBox.IsChecked == true)
+        {
+            AllowRemoteMcpCheckBox.IsChecked = false;
+        }
 
         _isSubmitting = true;
         _cancelCurrentSubmitRequested = false;
         _activeSessionIncludesDiagnostics = includeExtendedDiagnostics;
+        _activeSessionAllowsRemoteMcp = allowRemoteMcp;
         ConnectButton.IsEnabled = false;
         ServerHostTextBox.IsEnabled = false;
         ServerPortTextBox.IsEnabled = false;
         ResetServerPinButton.IsEnabled = false;
         EnableExtendedDiagnosticsCheckBox.IsEnabled = false;
+        AllowRemoteMcpCheckBox.IsEnabled = false;
         DisconnectButton.IsEnabled = true;
         DisconnectButton.Content = GetStr("ActionCancelRequest");
 
@@ -382,7 +413,7 @@ public partial class MainWindow : Window
             var targetHost = resolved?.Host ?? rawHost;
             var targetPort = resolved?.Port ?? port;
 
-            var collector = new WindowsSystemOverviewCollector(includeExtendedDiagnostics);
+            var collector = new WindowsSystemOverviewCollector(includeExtendedDiagnostics, allowRemoteMcp);
             _activeCollector = collector;
 
             var client = new DiagSpanTlsClient(
@@ -598,7 +629,28 @@ public partial class MainWindow : Window
     private void ResetExtendedDiagnosticsOption()
     {
         _activeSessionIncludesDiagnostics = false;
+        _activeSessionAllowsRemoteMcp = false;
         EnableExtendedDiagnosticsCheckBox.IsChecked = false;
+        AllowRemoteMcpCheckBox.IsChecked = false;
+        AllowRemoteMcpCheckBox.IsEnabled = false;
+    }
+
+    private bool IsConsentEditableNow()
+    {
+        var state = _client?.State ?? SessionState.Disconnected;
+        return (state is SessionState.Disconnected or SessionState.Ended) && !_isSubmitting;
+    }
+
+    private void SyncConsentCheckBoxState(bool canEditConsent)
+    {
+        var diagnosticsChecked = EnableExtendedDiagnosticsCheckBox.IsChecked == true;
+        if (!diagnosticsChecked && AllowRemoteMcpCheckBox.IsChecked == true)
+        {
+            AllowRemoteMcpCheckBox.IsChecked = false;
+        }
+
+        EnableExtendedDiagnosticsCheckBox.IsEnabled = canEditConsent;
+        AllowRemoteMcpCheckBox.IsEnabled = canEditConsent && diagnosticsChecked;
     }
 
     private void UpdateUiForState(SessionState state, string taskKey)
@@ -618,12 +670,14 @@ public partial class MainWindow : Window
         ServerHostTextBox.IsEnabled = isIdle && !_isSubmitting;
         ServerPortTextBox.IsEnabled = isIdle && !_isSubmitting;
         ResetServerPinButton.IsEnabled = isIdle && !_isSubmitting;
-        EnableExtendedDiagnosticsCheckBox.IsEnabled = isIdle && !_isSubmitting;
+        SyncConsentCheckBoxState(isIdle && !_isSubmitting);
 
         StatusBadgeText.Text = state switch
         {
             SessionState.Connected => _activeSessionIncludesDiagnostics
-                ? GetStr("StatusSharingOverviewWithDiagnostics")
+                ? (_activeSessionAllowsRemoteMcp
+                    ? GetStr("StatusSharingOverviewWithRemoteMcp")
+                    : GetStr("StatusSharingOverviewWithDiagnostics"))
                 : GetStr("StatusSharingOverview"),
             SessionState.AwaitingApproval => GetStr("StatusAwaitingApproval"),
             SessionState.TemporarilyOffline => GetStr("StatusTemporarilyOffline"),
@@ -644,10 +698,14 @@ public partial class MainWindow : Window
             "Status.VerifyingServer" => GetStr("StatusVerifyingServer"),
             "Status.AwaitingApproval" => GetStr("StatusAwaitingApproval"),
             "Status.CollectingOverview" => _activeSessionIncludesDiagnostics
-                ? GetStr("StatusCollectingOverviewWithDiagnostics")
+                ? (_activeSessionAllowsRemoteMcp
+                    ? GetStr("StatusCollectingOverviewWithRemoteMcp")
+                    : GetStr("StatusCollectingOverviewWithDiagnostics"))
                 : GetStr("StatusCollectingOverview"),
             "Status.SharingOverview" => _activeSessionIncludesDiagnostics
-                ? GetStr("StatusSharingOverviewWithDiagnostics")
+                ? (_activeSessionAllowsRemoteMcp
+                    ? GetStr("StatusSharingOverviewWithRemoteMcp")
+                    : GetStr("StatusSharingOverviewWithDiagnostics"))
                 : GetStr("StatusSharingOverview"),
             "Status.TemporarilyOffline" => GetStr("StatusTemporarilyOffline"),
             "Status.Reconnecting" => GetStr("StatusReconnecting"),

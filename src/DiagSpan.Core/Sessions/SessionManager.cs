@@ -70,7 +70,8 @@ public sealed record DeviceSessionSnapshot(
     SessionEndReason EndReason,
     SystemOverview? LatestOverview,
     DateTimeOffset? LastReceivedAtUtc,
-    long RefreshSequence)
+    long RefreshSequence,
+    long ConnectionGeneration = 0)
 {
     public string DisplayName => !string.IsNullOrWhiteSpace(FriendlyName)
         ? FriendlyName
@@ -681,6 +682,7 @@ public sealed class SessionManager
                 record.State = SessionState.Connected;
                 record.OfflineSinceUtc = null;
                 record.LastSeenAtUtc = now;
+                record.ConnectionGeneration++;
                 if (!string.IsNullOrWhiteSpace(remoteAddress))
                 {
                     record.RemoteAddress = remoteAddress.Trim();
@@ -1375,6 +1377,7 @@ public sealed class SessionManager
         public DateTimeOffset? LastReceivedAtUtc { get; set; }
         public long IssuedRefreshSequence { get; set; }
         public long AppliedRefreshSequence { get; set; }
+        public long ConnectionGeneration { get; set; }
         public byte[]? ResumeTokenHash { get; set; }
 
         public DeviceSessionSnapshot ToSnapshot() =>
@@ -1395,7 +1398,8 @@ public sealed class SessionManager
                 EndReason: EndReason,
                 LatestOverview: LatestOverview,
                 LastReceivedAtUtc: LastReceivedAtUtc,
-                RefreshSequence: AppliedRefreshSequence);
+                RefreshSequence: AppliedRefreshSequence,
+                ConnectionGeneration: ConnectionGeneration);
     }
 }
 

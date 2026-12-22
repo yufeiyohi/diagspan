@@ -33,6 +33,7 @@ public partial class MainWindow : Window
     private readonly DeviceSelectionGuard _selectionGuard = new();
     private readonly DeviceContextMenuCoordinator _contextMenuCoordinator = new();
     private readonly SemaphoreSlim _mcpLifecycleLock = new(1, 1);
+    private readonly McpTokenStore _mcpTokenStore = new(ServerEnvironmentServices.GetAppDataDirectory());
     private readonly DispatcherTimer _uiTimer = new() { Interval = TimeSpan.FromSeconds(1) };
     private readonly ObservableCollection<PendingApprovalItem> _pendingItems = new();
     private readonly HashSet<string> _notifiedPendingRequestIds = new(StringComparer.Ordinal);
@@ -44,8 +45,9 @@ public partial class MainWindow : Window
     private X509Certificate2? _serverIdentityCert;
     private DiagSpanTlsServer? _server;
     private ActiveMcpRun? _activeMcpRun;
+    private CancellationTokenSource? _activeSelfTestCts;
     private McpSettingsWindow? _openMcpSettingsWindow;
-    private int _mcpConfiguredPort = McpSessionGrant.DefaultPort;
+    private McpSettingsWindow.McpDialogDraftState _mcpDraftState = new();
     private bool _isInitializing = true;
     private bool _isTransitioningService;
     private bool _isMigratingStorage;
@@ -82,6 +84,7 @@ public partial class MainWindow : Window
         }
 
         InitializeServerIdentity();
+        _mcpDraftState.UsePersistentToken = SafeHasSavedMcpPersistentToken();
         PopulateOptionCombos();
         PopulateBindAddresses();
         PortTextBox.Text = _preferences.Port.ToString(CultureInfo.InvariantCulture);
@@ -470,18 +473,23 @@ public partial class MainWindow : Window
 
         var dialog = new McpSettingsWindow(
             owner: this,
-            initialPort: _mcpConfiguredPort,
+            initialDraft: _mcpDraftState,
             getVisibleSessions: GetVisibleSessionsForMcp,
             getDeviceListenerPort: GetActiveDeviceListenerPort,
             getRunSnapshot: GetMcpRunUiSnapshot,
+            getRequestLogSnapshot: GetMcpRequestLogSnapshot,
+            hasSavedPersistentToken: SafeHasSavedMcpPersistentToken,
             startMcpAsync: StartMcpFromDialogAsync,
-            stopMcpAsync: StopMcpAsync);
+            stopMcpAsync: StopMcpAsync,
+            runSelfTestAsync: RunMcpSelfTestAsync,
+            resetPersistentToken: TryResetMcpPersistentToken,
+            forgetPersistentToken: TryForgetMcpPersistentToken);
 
         _openMcpSettingsWindow = dialog;
         try
         {
             _ = dialog.ShowDialog();
-            _mcpConfiguredPort = dialog.SelectedPort;
+            _mcpDraftState = dialog.CaptureDraftState();
         }
         finally
         {
@@ -512,10 +520,77 @@ public partial class MainWindow : Window
         return server.BoundEndPoint?.Port ?? server.Options.Port;
     }
 
+    private bool SafeHasSavedMcpPersistentToken()
+    {
+        try
+        {
+            return _mcpTokenStore.Exists;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private bool TryResetMcpPersistentToken()
+    {
+        if (IsMcpRunning())
+        {
+            return false;
+        }
+
+        try
+        {
+            _mcpTokenStore.Reset();
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private bool TryForgetMcpPersistentToken()
+    {
+        if (IsMcpRunning())
+        {
+            return false;
+        }
+
+        try
+        {
+            _mcpTokenStore.Forget();
+            _mcpDraftState.UsePersistentToken = false;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private bool IsMcpRunning()
     {
         var run = Volatile.Read(ref _activeMcpRun);
         return run is not null && run.Host.IsRunning;
+    }
+
+    private IReadOnlyList<McpRequestEntry> GetMcpRequestLogSnapshot()
+    {
+        var run = Volatile.Read(ref _activeMcpRun);
+        if (run is null)
+        {
+            return Array.Empty<McpRequestEntry>();
+        }
+
+        try
+        {
+            return run.RequestLog.Snapshot();
+        }
+        catch
+        {
+            return Array.Empty<McpRequestEntry>();
+        }
     }
 
     private McpSettingsWindow.McpRunUiSnapshot GetMcpRunUiSnapshot()
@@ -534,12 +609,18 @@ public partial class MainWindow : Window
             }
 
             return new McpSettingsWindow.McpRunUiSnapshot(
-                IsRunning: true,
-                Port: run.Host.Port > 0 ? run.Host.Port : null,
-                EndpointUrl: run.Host.Endpoint,
-                AccessToken: run.Host.Token,
-                GrantedSessionIds: run.Grant.GrantedSessionIds,
-                DeviceIdBySessionId: run.Host.GetActiveDeviceIdMap());
+                isRunning: true,
+                mode: run.Mode,
+                listenAddressText: run.ListenAddressText,
+                allowedRemoteAddressText: run.AllowedRemoteAddressText,
+                certThumbprint: run.CertThumbprint,
+                usedPersistentToken: run.UsedPersistentToken,
+                port: run.Host.Port > 0 ? run.Host.Port : null,
+                endpointUrl: run.Host.Endpoint,
+                accessToken: run.Host.Token,
+                grantedSessionIds: run.Grant.GrantedSessionIds,
+                deviceIdBySessionId: run.Host.GetActiveDeviceIdMap(),
+                requestLogSnapshot: run.RequestLog.Snapshot());
         }
         catch
         {
@@ -548,10 +629,10 @@ public partial class MainWindow : Window
     }
 
     private async Task<McpSettingsWindow.McpDialogStartOutcome> StartMcpFromDialogAsync(
-        int port,
-        IReadOnlyList<string> selectedSessionIds)
+        McpSettingsWindow.McpDialogStartRequest startRequest)
     {
         await _mcpLifecycleLock.WaitAsync();
+        X509Certificate2? acquiredCert = null;
         try
         {
             var activeServer = _server;
@@ -566,7 +647,11 @@ public partial class MainWindow : Window
             }
 
             var activeDevicePort = activeServer.BoundEndPoint?.Port ?? activeServer.Options.Port;
-            if (!McpSessionGrant.TryValidatePort(port.ToString(CultureInfo.InvariantCulture), activeDevicePort, out var validatedPort, out var portError))
+            if (!McpSessionGrant.TryValidatePort(
+                startRequest.Port.ToString(CultureInfo.InvariantCulture),
+                activeDevicePort,
+                out var validatedPort,
+                out var portError))
             {
                 var portMsg = portError == McpPortValidationError.ConflictsWithDeviceListenerPort
                     ? GetStr("ErrorMcpPortConflict")
@@ -574,11 +659,73 @@ public partial class MainWindow : Window
                 return new McpSettingsWindow.McpDialogStartOutcome(false, portMsg);
             }
 
-            // Create a fresh, independent grant per MCP run and bind the MCP host callback directly
-            // to the thread-safe SessionManager without touching the UI thread.
+            IPAddress listenAddress;
+            IPAddress? allowedRemoteAddress = null;
+            string? certThumbprint = null;
+            var isRemoteMode = startRequest.Mode == McpListenMode.LanRemoteHttps;
+
+            switch (startRequest.Mode)
+            {
+                case McpListenMode.LoopbackIPv4:
+                    listenAddress = IPAddress.Loopback;
+                    break;
+                case McpListenMode.LoopbackIPv6:
+                    listenAddress = IPAddress.IPv6Loopback;
+                    break;
+                case McpListenMode.LanRemoteHttps:
+                    if (!McpNetworkAndCertServices.TryParseStrictRfc1918IPv4(startRequest.LanListenIpText, out var parsedLanIp)
+                        || !McpNetworkAndCertServices.IsAssignedLocalRfc1918IPv4(parsedLanIp))
+                    {
+                        return new McpSettingsWindow.McpDialogStartOutcome(false, GetStr("ErrorMcpLanIpRequired"));
+                    }
+
+                    if (!McpNetworkAndCertServices.TryParseStrictRfc1918IPv4(startRequest.AllowedRemoteIpText, out var parsedClientIp))
+                    {
+                        return new McpSettingsWindow.McpDialogStartOutcome(false, GetStr("ErrorMcpAllowedClientIpInvalid"));
+                    }
+
+                    if (parsedClientIp!.Equals(parsedLanIp!))
+                    {
+                        return new McpSettingsWindow.McpDialogStartOutcome(false, GetStr("ErrorMcpAllowedClientEqualsListenIp"));
+                    }
+
+                    if (!McpNetworkAndCertServices.TryAcquireValidHttpsCertificate(startRequest.CertThumbprint, parsedLanIp, out acquiredCert)
+                        || acquiredCert is null)
+                    {
+                        return new McpSettingsWindow.McpDialogStartOutcome(false, GetStr("ErrorMcpCertInvalid"));
+                    }
+
+                    listenAddress = parsedLanIp!;
+                    allowedRemoteAddress = parsedClientIp!;
+                    certThumbprint = acquiredCert.Thumbprint;
+                    break;
+                default:
+                    return new McpSettingsWindow.McpDialogStartOutcome(false, GetStr("ErrorMcpStartFailed"));
+            }
+
+            // Load/create DPAPI persistent token before host start so DPAPI read/write failures report
+            // a clear token-store error instead of a generic start failure.
+            string? persistentToken = null;
+            if (startRequest.UsePersistentToken)
+            {
+                try
+                {
+                    persistentToken = _mcpTokenStore.GetOrCreate();
+                    if (string.IsNullOrWhiteSpace(persistentToken))
+                    {
+                        return new McpSettingsWindow.McpDialogStartOutcome(false, GetStr("ErrorMcpTokenStoreFailed"));
+                    }
+                }
+                catch
+                {
+                    return new McpSettingsWindow.McpDialogStartOutcome(false, GetStr("ErrorMcpTokenStoreFailed"));
+                }
+            }
+
+            // Create a fresh, independent grant per MCP run. Cross-machine mode strictly requires RemoteMcpConsent.
             var sessionManager = activeServer.SessionManager;
-            var runGrant = new McpSessionGrant();
-            var activation = runGrant.Activate(selectedSessionIds, sessionManager.GetVisibleSessions());
+            var runGrant = new McpSessionGrant(requireRemoteConsent: isRemoteMode);
+            var activation = runGrant.Activate(startRequest.SelectedSessionIds, sessionManager.GetVisibleSessions());
             if (!activation.Succeeded)
             {
                 var activationMsg = activation.Error switch
@@ -590,9 +737,19 @@ public partial class MainWindow : Window
                 return new McpSettingsWindow.McpDialogStartOutcome(false, activationMsg);
             }
 
+            var requestLog = new McpRequestLog();
+            Func<string>? persistentTokenProvider = persistentToken is not null
+                ? () => persistentToken
+                : null;
+
             var hostOptions = new McpHostOptions
             {
                 Port = validatedPort,
+                ListenAddress = listenAddress,
+                AllowedRemoteAddress = allowedRemoteAddress,
+                ServerCertificate = acquiredCert,
+                PersistentTokenProvider = persistentTokenProvider,
+                RequestLog = requestLog,
                 ServerVersion = AppVersionReader.GetDisplayVersion(Assembly.GetExecutingAssembly()),
             };
 
@@ -647,20 +804,107 @@ public partial class MainWindow : Window
             // Materialize initial anonymous MCP deviceId mappings immediately for the settings dialog.
             _ = host.GetActiveDeviceIdMap();
 
-            Volatile.Write(ref _activeMcpRun, new ActiveMcpRun(runGrant, host));
-            _mcpConfiguredPort = host.Port > 0 ? host.Port : validatedPort;
+            // Transfer certificate ownership to ActiveMcpRun so finally does not dispose it.
+            var runCert = acquiredCert;
+            acquiredCert = null;
+
+            var activeRun = new ActiveMcpRun(
+                grant: runGrant,
+                host: host,
+                requestLog: requestLog,
+                serverCertificate: runCert,
+                mode: startRequest.Mode,
+                listenAddressText: listenAddress.ToString(),
+                allowedRemoteAddressText: allowedRemoteAddress?.ToString(),
+                certThumbprint: certThumbprint,
+                usedPersistentToken: startRequest.UsePersistentToken);
+
+            Volatile.Write(ref _activeMcpRun, activeRun);
+            _mcpDraftState.Port = host.Port > 0 ? host.Port : validatedPort;
+            _mcpDraftState.Mode = startRequest.Mode;
+            _mcpDraftState.UsePersistentToken = startRequest.UsePersistentToken;
+            if (isRemoteMode)
+            {
+                _mcpDraftState.SelectedLanListenIp = listenAddress.ToString();
+                _mcpDraftState.AllowedRemoteIpText = allowedRemoteAddress?.ToString() ?? string.Empty;
+                _mcpDraftState.SelectedCertThumbprint = certThumbprint;
+            }
+
             SetCurrentAction(GetStr("StatusMcpStarted"));
             return new McpSettingsWindow.McpDialogStartOutcome(true, null);
         }
         finally
         {
+            acquiredCert?.Dispose();
             _mcpLifecycleLock.Release();
             UpdateServiceUiState();
         }
     }
 
+    private async Task<McpSelfTestResult?> RunMcpSelfTestAsync(CancellationToken dialogCancellationToken)
+    {
+        using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var runCts = CancellationTokenSource.CreateLinkedTokenSource(dialogCancellationToken, timeoutCts.Token);
+
+        var previous = Interlocked.Exchange(ref _activeSelfTestCts, runCts);
+        if (previous is not null)
+        {
+            try
+            {
+                previous.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        var lockAcquired = false;
+        try
+        {
+            // Execute strictly under the MCP lifecycle lock using the active host's own endpoint and token
+            // (never user-supplied URLs) so stop/dispose cannot race with the self-test.
+            await _mcpLifecycleLock.WaitAsync(runCts.Token);
+            lockAcquired = true;
+
+            var run = Volatile.Read(ref _activeMcpRun);
+            if (run is null
+                || !run.Host.IsRunning
+                || string.IsNullOrWhiteSpace(run.Host.Endpoint)
+                || string.IsNullOrWhiteSpace(run.Host.Token))
+            {
+                return null;
+            }
+
+            return await McpSelfTest.RunAsync(run.Host.Endpoint!, run.Host.Token!, runCts.Token);
+        }
+        finally
+        {
+            Interlocked.CompareExchange(ref _activeSelfTestCts, null, runCts);
+            if (lockAcquired)
+            {
+                _mcpLifecycleLock.Release();
+            }
+        }
+    }
+
+    private void CancelActiveSelfTest()
+    {
+        var cts = Volatile.Read(ref _activeSelfTestCts);
+        if (cts is not null)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+    }
+
     private async Task StopMcpAsync()
     {
+        CancelActiveSelfTest();
         await _mcpLifecycleLock.WaitAsync();
         try
         {
@@ -690,6 +934,7 @@ public partial class MainWindow : Window
                 {
                 }
 
+                run.ServerCertificate?.Dispose();
                 run.Grant.RevokeAll();
             }
 
@@ -2303,7 +2548,42 @@ public partial class MainWindow : Window
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool FlashWindowEx(ref FLASHWINFO pwfi);
 
-    private sealed record ActiveMcpRun(McpSessionGrant Grant, McpHost Host);
+    private sealed class ActiveMcpRun
+    {
+        public ActiveMcpRun(
+            McpSessionGrant grant,
+            McpHost host,
+            McpRequestLog requestLog,
+            X509Certificate2? serverCertificate,
+            McpListenMode mode,
+            string listenAddressText,
+            string? allowedRemoteAddressText,
+            string? certThumbprint,
+            bool usedPersistentToken)
+        {
+            Grant = grant;
+            Host = host;
+            RequestLog = requestLog;
+            ServerCertificate = serverCertificate;
+            Mode = mode;
+            ListenAddressText = listenAddressText;
+            AllowedRemoteAddressText = allowedRemoteAddressText;
+            CertThumbprint = certThumbprint;
+            UsedPersistentToken = usedPersistentToken;
+        }
+
+        public McpSessionGrant Grant { get; }
+        public McpHost Host { get; }
+        public McpRequestLog RequestLog { get; }
+        public X509Certificate2? ServerCertificate { get; }
+        public McpListenMode Mode { get; }
+        public string ListenAddressText { get; }
+        public string? AllowedRemoteAddressText { get; }
+        public string? CertThumbprint { get; }
+        public bool UsedPersistentToken { get; }
+
+        public override string ToString() => nameof(ActiveMcpRun);
+    }
 
     private sealed record EnumChoice<T>(T Value, string Label);
 

@@ -19,16 +19,26 @@ public sealed class WindowsSystemOverviewCollector : ISystemOverviewCollector, I
 
     private readonly BoundedDiagnosticsCollector? _diagnosticsCollector;
     private readonly AuthorizedSystemOverviewCollector _authorizedCollector;
+    private readonly bool _allowRemoteMcpConsent;
 
     public WindowsSystemOverviewCollector()
-        : this(includeExtendedDiagnostics: false)
+        : this(includeExtendedDiagnostics: false, allowRemoteMcpConsent: false, diagnosticsOptions: null)
     {
     }
 
     public WindowsSystemOverviewCollector(
         bool includeExtendedDiagnostics,
         DiagnosticsCollectionOptions? diagnosticsOptions = null)
+        : this(includeExtendedDiagnostics, allowRemoteMcpConsent: false, diagnosticsOptions: diagnosticsOptions)
     {
+    }
+
+    public WindowsSystemOverviewCollector(
+        bool includeExtendedDiagnostics,
+        bool allowRemoteMcpConsent,
+        DiagnosticsCollectionOptions? diagnosticsOptions = null)
+    {
+        _allowRemoteMcpConsent = includeExtendedDiagnostics && allowRemoteMcpConsent;
         var baseCollector = new BasicWindowsOverviewCollector();
         if (includeExtendedDiagnostics)
         {
@@ -51,8 +61,16 @@ public sealed class WindowsSystemOverviewCollector : ISystemOverviewCollector, I
 
     public bool IncludesExtendedDiagnostics => _authorizedCollector.IncludesDiagnostics;
 
-    public Task<SystemOverview> CollectAsync(string deviceId, CancellationToken cancellationToken)
-        => _authorizedCollector.CollectAsync(deviceId, cancellationToken);
+    public bool AllowsRemoteMcpConsent => _allowRemoteMcpConsent;
+
+    public async Task<SystemOverview> CollectAsync(string deviceId, CancellationToken cancellationToken)
+    {
+        var overview = await _authorizedCollector.CollectAsync(deviceId, cancellationToken).ConfigureAwait(false);
+        var effectiveRemoteConsent = _allowRemoteMcpConsent && overview.Diagnostics is not null;
+        return overview.RemoteMcpConsent == effectiveRemoteConsent
+            ? overview
+            : overview with { RemoteMcpConsent = effectiveRemoteConsent };
+    }
 
     public void Dispose()
     {

@@ -1,5 +1,6 @@
 using System.Buffers.Text;
 using System.Net;
+using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading.RateLimiting;
@@ -36,8 +37,8 @@ public sealed class McpHost : IAsyncDisposable
     {
         _sessionsProvider = sessionsProvider ?? throw new ArgumentNullException(nameof(sessionsProvider));
         _options = options ?? new McpHostOptions();
-        _options.Validate();
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _options.Validate(_timeProvider);
     }
 
     public bool IsRunning => Volatile.Read(ref _state) is not null;
@@ -69,7 +70,7 @@ public sealed class McpHost : IAsyncDisposable
                 candidate = CreateHostState();
                 await candidate.App.StartAsync(cancellationToken).ConfigureAwait(false);
 
-                var boundPort = ExtractLoopbackPort(candidate.App);
+                var boundPort = ExtractBoundPort(candidate.App, candidate.Policy);
                 candidate.SetBoundPort(boundPort);
                 candidate.SecurityGate.SetBoundPort(boundPort);
 
@@ -180,7 +181,8 @@ public sealed class McpHost : IAsyncDisposable
 
     private RunningHostState CreateHostState()
     {
-        var (token, tokenSha256) = GenerateToken();
+        var policy = _options.Validate(_timeProvider);
+        var (token, tokenSha256) = ResolveToken();
         var registry = new OpaqueDeviceSessionRegistry(_sessionsProvider, _timeProvider);
         var rateLimiter = new FixedWindowRateLimiter(new FixedWindowRateLimiterOptions
         {
@@ -197,7 +199,9 @@ public sealed class McpHost : IAsyncDisposable
             _options.RequestTimeout,
             _timeProvider,
             rateLimiter,
-            concurrencyGate);
+            concurrencyGate,
+            policy,
+            _options.RequestLog);
 
         WebApplication? app = null;
         try
@@ -221,9 +225,17 @@ public sealed class McpHost : IAsyncDisposable
                 kestrel.Limits.RequestHeadersTimeout = TimeSpan.FromSeconds(5);
                 kestrel.Limits.KeepAliveTimeout = TimeSpan.FromSeconds(30);
 
-                kestrel.Listen(IPAddress.Loopback, _options.Port, listenOptions =>
+                kestrel.Listen(policy.ListenAddress, _options.Port, listenOptions =>
                 {
                     listenOptions.Protocols = HttpProtocols.Http1;
+                    if (policy.UseTls)
+                    {
+                        listenOptions.UseHttps(httpsOptions =>
+                        {
+                            httpsOptions.ServerCertificate = _options.ServerCertificate!;
+                            httpsOptions.SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13;
+                        });
+                    }
                 });
             });
 
@@ -250,18 +262,46 @@ public sealed class McpHost : IAsyncDisposable
                     httpOptions.TimeProvider = _timeProvider;
                 })
                 .WithTools(tools, McpJsonSerializerDefaults.Options)
+                .WithMessageFilters(filters =>
+                {
+                    filters.AddIncomingFilter(next => async (messageContext, ct) =>
+                    {
+                        var method = messageContext.JsonRpcMessage switch
+                        {
+                            JsonRpcRequest req => req.Method,
+                            JsonRpcNotification notif => notif.Method,
+                            _ => null,
+                        };
+                        McpRequestObservationContext.RecordMcpMethod(method);
+                        await next(messageContext, ct).ConfigureAwait(false);
+                    });
+                })
                 .WithRequestFilters(filters =>
                 {
+                    filters.AddListToolsFilter(next => async (request, ct) =>
+                    {
+                        McpRequestObservationContext.RecordMcpMethod(McpRequestOperations.ToolsList);
+                        return await next(request, ct).ConfigureAwait(false);
+                    });
+
                     filters.AddCallToolFilter(next => async (request, ct) =>
                     {
+                        McpRequestObservationContext.RecordMcpMethod(McpRequestOperations.ToolsCall);
                         DiagSpanToolErrorContext.BeginScope();
                         try
                         {
                             var result = await next(request, ct).ConfigureAwait(false);
-                            return SanitizeCallToolResult(result);
+                            var sanitized = SanitizeCallToolResult(result);
+                            if (sanitized.IsError == true)
+                            {
+                                McpRequestObservationContext.MarkToolError();
+                            }
+
+                            return sanitized;
                         }
                         catch
                         {
+                            McpRequestObservationContext.MarkToolError();
                             var message = DiagSpanToolErrorContext.TryTake(out var kind)
                                 ? McpToolErrorMessages.FromKind(kind)
                                 : McpToolErrorMessages.InvalidToolRequest;
@@ -279,7 +319,7 @@ public sealed class McpHost : IAsyncDisposable
             app.UseRouting();
             app.MapMcp("/mcp");
 
-            return new RunningHostState(app, registry, securityGate, rateLimiter, concurrencyGate, token, tokenSha256);
+            return new RunningHostState(app, registry, securityGate, policy, rateLimiter, concurrencyGate, token, tokenSha256);
         }
         catch
         {
@@ -300,6 +340,26 @@ public sealed class McpHost : IAsyncDisposable
             CryptographicOperations.ZeroMemory(tokenSha256);
             throw;
         }
+    }
+
+    private (string Token, byte[] TokenSha256) ResolveToken()
+    {
+        if (_options.PersistentTokenProvider is null)
+        {
+            return GenerateToken();
+        }
+
+        var token = _options.PersistentTokenProvider();
+        if (!McpNetworkPolicy.IsValidPersistentToken(token))
+        {
+            throw new InvalidOperationException(
+                "Persistent MCP token must be a 64-character uppercase hexadecimal string representing 32 random bytes.");
+        }
+
+        var tokenUtf8 = Encoding.UTF8.GetBytes(token);
+        var tokenSha256 = SHA256.HashData(tokenUtf8);
+        CryptographicOperations.ZeroMemory(tokenUtf8);
+        return (token, tokenSha256);
     }
 
     private static CallToolResult SanitizeCallToolResult(CallToolResult result)
@@ -328,7 +388,7 @@ public sealed class McpHost : IAsyncDisposable
         };
     }
 
-    private static int ExtractLoopbackPort(WebApplication app)
+    private static int ExtractBoundPort(WebApplication app, McpNetworkPolicy policy)
     {
         var server = app.Services.GetRequiredService<IServer>();
         var addressesFeature = server.Features.Get<IServerAddressesFeature>();
@@ -336,17 +396,20 @@ public sealed class McpHost : IAsyncDisposable
 
         if (addresses is null || addresses.Count != 1)
         {
-            throw new InvalidOperationException("MCP host failed to bind to a single loopback address.");
+            throw new InvalidOperationException("MCP host failed to bind to a single address.");
         }
 
         var boundAddress = addresses.First();
+        var expectedScheme = policy.UseTls ? Uri.UriSchemeHttps : Uri.UriSchemeHttp;
+
         if (!Uri.TryCreate(boundAddress, UriKind.Absolute, out var uri)
-            || !string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
-            || !IPAddress.TryParse(uri.Host, out var ip)
-            || !ip.Equals(IPAddress.Loopback)
+            || !string.Equals(uri.Scheme, expectedScheme, StringComparison.OrdinalIgnoreCase)
+            || !IPAddress.TryParse(uri.DnsSafeHost, out var ip)
+            || ip.AddressFamily != policy.ListenAddress.AddressFamily
+            || !ip.Equals(policy.ListenAddress)
             || uri.Port <= 0)
         {
-            throw new InvalidOperationException("MCP host bound address violated loopback constraint.");
+            throw new InvalidOperationException("MCP host bound address violated configured network policy.");
         }
 
         return uri.Port;
@@ -399,6 +462,7 @@ public sealed class McpHost : IAsyncDisposable
             WebApplication app,
             OpaqueDeviceSessionRegistry registry,
             McpSecurityGate securityGate,
+            McpNetworkPolicy policy,
             RateLimiter rateLimiter,
             SemaphoreSlim concurrencyGate,
             string token,
@@ -407,6 +471,7 @@ public sealed class McpHost : IAsyncDisposable
             App = app;
             Registry = registry;
             SecurityGate = securityGate;
+            Policy = policy;
             RateLimiter = rateLimiter;
             ConcurrencyGate = concurrencyGate;
             Token = token;
@@ -416,6 +481,7 @@ public sealed class McpHost : IAsyncDisposable
         public WebApplication App { get; }
         public OpaqueDeviceSessionRegistry Registry { get; }
         public McpSecurityGate SecurityGate { get; }
+        public McpNetworkPolicy Policy { get; }
         public RateLimiter RateLimiter { get; }
         public SemaphoreSlim ConcurrencyGate { get; }
         public string Token { get; }
@@ -426,7 +492,7 @@ public sealed class McpHost : IAsyncDisposable
         public void SetBoundPort(int port)
         {
             Port = port;
-            Endpoint = $"http://127.0.0.1:{port}/mcp";
+            Endpoint = Policy.FormatEndpoint(port);
         }
     }
 }

@@ -133,7 +133,9 @@
                         <CheckBox x:Name="EnableExtendedDiagnosticsCheckBox"
                                   IsChecked="False"
                                   Foreground="{DynamicResource TextPrimaryBrush}"
-                                  VerticalContentAlignment="Top">
+                                  VerticalContentAlignment="Top"
+                                  Checked="OnExtendedDiagnosticsCheckChanged"
+                                  Unchecked="OnExtendedDiagnosticsCheckChanged">
                             <TextBlock Text="{DynamicResource OptionEnableExtendedDiagnostics}"
                                        FontWeight="SemiBold"
                                        TextWrapping="Wrap" />
@@ -150,6 +152,25 @@
                                    FontSize="12"
                                    TextWrapping="Wrap"
                                    Margin="22,6,0,0" />
+
+                        <CheckBox x:Name="AllowRemoteMcpCheckBox"
+                                  IsChecked="False"
+                                  IsEnabled="False"
+                                  Foreground="{DynamicResource TextPrimaryBrush}"
+                                  VerticalContentAlignment="Top"
+                                  Margin="22,8,0,0"
+                                  Checked="OnRemoteMcpConsentCheckChanged"
+                                  Unchecked="OnRemoteMcpConsentCheckChanged">
+                            <TextBlock Text="{DynamicResource OptionAllowRemoteMcp}"
+                                       FontWeight="SemiBold"
+                                       TextWrapping="Wrap" />
+                        </CheckBox>
+
+                        <TextBlock Text="{DynamicResource RemoteMcpConsentDetails}"
+                                   Foreground="{DynamicResource TextSecondaryBrush}"
+                                   FontSize="12"
+                                   TextWrapping="Wrap"
+                                   Margin="44,4,0,0" />
                     </StackPanel>
                 </Border>
 

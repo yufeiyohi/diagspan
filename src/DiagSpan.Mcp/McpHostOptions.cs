@@ -1,8 +1,16 @@
+using System.Net;
+using System.Security.Cryptography.X509Certificates;
+
 namespace DiagSpan.Mcp;
 
 public sealed record McpHostOptions
 {
     public int Port { get; init; }
+    public IPAddress ListenAddress { get; init; } = IPAddress.Loopback;
+    public IPAddress? AllowedRemoteAddress { get; init; }
+    public X509Certificate2? ServerCertificate { get; init; }
+    public Func<string>? PersistentTokenProvider { get; init; }
+    public McpRequestLog? RequestLog { get; init; }
     public long MaxRequestBodyBytes { get; init; } = 64 * 1024;
     public int MaxConcurrentRequests { get; init; } = 8;
     public int MaxConcurrentConnections { get; init; } = 32;
@@ -12,7 +20,9 @@ public sealed record McpHostOptions
     public string ServerName { get; init; } = "DiagSpan";
     public string ServerVersion { get; init; } = "0.2.0";
 
-    internal void Validate()
+    internal McpNetworkPolicy Validate(
+        TimeProvider? timeProvider = null,
+        Func<IReadOnlyCollection<IPAddress>>? localAddressesProvider = null)
     {
         if (Port is < 0 or > 65535)
         {
@@ -58,5 +68,7 @@ public sealed record McpHostOptions
         {
             throw new ArgumentException("ServerVersion is required.", nameof(ServerVersion));
         }
+
+        return McpNetworkPolicy.ValidateAndCreate(this, timeProvider, localAddressesProvider);
     }
 }

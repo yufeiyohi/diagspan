@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace DiagSpan.Core.Overview;
 
 public enum FieldAvailabilityStatus
@@ -47,6 +49,9 @@ public sealed record SystemOverview
     public required string ClientVersion { get; init; }
     public required DateTimeOffset CollectedAtUtc { get; init; }
     public SystemDiagnosticsSummary? Diagnostics { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool RemoteMcpConsent { get; init; }
 }
 
 public interface ISystemOverviewCollector

@@ -413,8 +413,8 @@ public sealed class McpLoopbackIntegrationTests
             $"Connection: close\r\n\r\n");
         Assert.Equal(403, emptyOriginStatus);
 
-        // 7. Host mismatch (localhost / evil.com / wrong port) -> 403 via raw HTTP
-        foreach (var badHost in new[] { $"localhost:{host.Port}", $"evil.example:{host.Port}", "127.0.0.1:1" })
+        // 7. Host mismatch (localhost.evil / evil.example / wrong port) -> 403 via raw HTTP
+        foreach (var badHost in new[] { $"localhost.evil:{host.Port}", $"evil.example:{host.Port}", "127.0.0.1:1" })
         {
             var status = await SendRawHttpAndReadStatusCodeAsync(
                 host.Port,

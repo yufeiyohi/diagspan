@@ -15,10 +15,12 @@
     <sys:String x:Key="LabelClientFingerprint">本机客户端身份指纹 (SPKI SHA-256)</sys:String>
     <sys:String x:Key="ActionResetServerTrust">重置该服务端已保存指纹</sys:String>
     <sys:String x:Key="SharingScopeTitle">共享范围说明（只读）</sys:String>
-    <sys:String x:Key="SharingScopeSummary">默认仅共享基础概览：仅在您主动发起连接、核对服务端指纹并经服务端人工批准（或已建立持久信任）后，共享计算机名、Windows 版本及 Build、系统架构、运行时间、客户端版本与采集时间。未勾选下方扩展诊断时，服务端不允许将本次会话授权给本机 AI/MCP。无远程控制、命令执行或系统修改。</sys:String>
+    <sys:String x:Key="SharingScopeSummary">默认仅共享基础概览：仅在您主动发起连接、核对服务端指纹并经服务端人工批准（或已建立持久信任）后，共享计算机名、Windows 版本及 Build、系统架构、运行时间、客户端版本与采集时间。未勾选下方扩展诊断时，服务端不允许将本次会话授权给本机或跨机 AI/MCP。无远程控制、命令执行或系统修改。</sys:String>
     <sys:String x:Key="OptionEnableExtendedDiagnostics">本次连接可选共享有限扩展只读诊断摘要（默认关闭，不保存）</sys:String>
     <sys:String x:Key="ExtendedDiagnosticsScopeDetails">勾选后，仅在首次连接与服务端手动刷新时附加采集 Windows 11 原生只读摘要：CPU 当前采样占用率、物理内存总量/可用量、系统盘总量/可用量、进程数量及高内存前 5 工作集（仅排名和内存大小，无真实进程名或命令行）、服务运行/停止数量、网络接口总数/在线数量（无地址、连接、SSID 或 MAC），以及近 24 小时 System 与 Application 警告/错误/严重事件限量汇总（仅级别、计数与高频事件数字 ID，不读正文、无来源名称和 XML，超限将注明截断）。</sys:String>
-    <sys:String x:Key="ExtendedDiagnosticsAiNotice">服务端 AI/MCP 授权说明：仅当本次连接勾选此项后，服务端才允许操作员将脱敏概览与扩展摘要授权给服务端本机 AI/MCP 读取（默认关闭）。连接、已连接及重连期间不允许更改此项，您可随时断开连接，且每次人工连接结束后自动重置为关闭。</sys:String>
+    <sys:String x:Key="ExtendedDiagnosticsAiNotice">服务端本机 AI/MCP 授权说明：仅勾选此项时，服务端仅允许操作员将脱敏概览与扩展摘要授权给服务端本机 AI/MCP 读取（默认关闭，不会共享给另一台 AI 电脑）。连接、已连接及重连期间不允许更改此项，您可随时断开连接，且每次人工连接结束后自动重置为关闭。</sys:String>
+    <sys:String x:Key="OptionAllowRemoteMcp">同时允许本次连接经受限 HTTPS MCP 共享给另一台 AI 电脑（默认关闭，不保存）</sys:String>
+    <sys:String x:Key="RemoteMcpConsentDetails">仅在勾选上方扩展诊断后才可勾选；跨机共享须两端均使用 v0.2.0-beta.2，不可与 v0.2.0-beta.1 混用。未勾选此项时，即使已勾选扩展诊断，服务端也只允许服务端本机 AI/MCP 读取。取消扩展诊断时将自动取消此项；连接、已连接及重连期间锁定，您可随时断开连接，且每次人工连接结束后自动重置为关闭。</sys:String>
     <sys:String x:Key="ActionConnect">申请连接</sys:String>
     <sys:String x:Key="ActionCancelRequest">取消申请</sys:String>
     <sys:String x:Key="ActionDisconnect">断开连接</sys:String>
@@ -33,8 +35,10 @@
     <sys:String x:Key="StatusAwaitingApproval">等待服务端人工审批（最多 60 秒）...</sys:String>
     <sys:String x:Key="StatusCollectingOverview">正在采集只读基础概览...</sys:String>
     <sys:String x:Key="StatusCollectingOverviewWithDiagnostics">正在采集只读概览与扩展诊断摘要...</sys:String>
+    <sys:String x:Key="StatusCollectingOverviewWithRemoteMcp">正在采集只读概览与扩展诊断（允许跨机受限 HTTPS AI）...</sys:String>
     <sys:String x:Key="StatusSharingOverview">已连接 · 正在共享基础概览</sys:String>
     <sys:String x:Key="StatusSharingOverviewWithDiagnostics">已连接 · 正在共享概览与扩展诊断</sys:String>
+    <sys:String x:Key="StatusSharingOverviewWithRemoteMcp">已连接 · 正在共享概览与扩展诊断（允许跨机受限 HTTPS AI）</sys:String>
     <sys:String x:Key="StatusTemporarilyOffline">暂时离线 · 正在尝试恢复原会话...</sys:String>
     <sys:String x:Key="StatusReconnecting">正在恢复原会话...</sys:String>
     <sys:String x:Key="StatusSessionEnded">当前会话已结束，可重新发起连接。</sys:String>
