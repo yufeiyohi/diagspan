@@ -16,13 +16,13 @@ public sealed class V2_ProtocolAndMigrationTests
     [Fact]
     public void ProtocolConstants_CurrentVersion_MustBeV3()
     {
-        Assert.Equal(3, ProtocolConstants.CurrentVersion);
+        Assert.Equal(4, ProtocolConstants.CurrentVersion);
     }
 
     [Fact]
     public async Task ReadEnvelopeAsync_RejectsLegacyV1AndV2Frames()
     {
-        foreach (var legacyVersion in new[] { 1, 2 })
+        foreach (var legacyVersion in new[] { 1, 2, 3 })
         {
             var legacyJson = $$$"""{"Version":{{{legacyVersion}}},"Type":1,"Payload":{}}""";
             var payload = Encoding.UTF8.GetBytes(legacyJson);

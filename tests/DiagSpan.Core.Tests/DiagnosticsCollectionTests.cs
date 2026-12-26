@@ -355,7 +355,7 @@ public sealed class DiagnosticsCollectionTests
     [Fact]
     public async Task ProtocolV3_FramingRoundTripsOverviewWithAndWithoutDiagnostics_AndRejectsV1V2()
     {
-        Assert.Equal(3, ProtocolConstants.CurrentVersion);
+        Assert.Equal(4, ProtocolConstants.CurrentVersion);
 
         var clock = new TestTimeProvider();
         var dataSource = new SyntheticDiagnosticsDataSource();
@@ -369,7 +369,7 @@ public sealed class DiagnosticsCollectionTests
         var basicEnvelope = BoundedMessageFramer.CreateEnvelope(
             ProtocolMessageType.OverviewSnapshot,
             new OverviewSnapshotPayload(0, baseOverview));
-        Assert.Equal(3, basicEnvelope.Version);
+        Assert.Equal(4, basicEnvelope.Version);
 
         await using (var ms = new MemoryStream())
         {
@@ -399,8 +399,8 @@ public sealed class DiagnosticsCollectionTests
             Assert.Equal(5, payload.Overview.Diagnostics.Processes.Value!.TopMemoryWorkingSets.Count);
         }
 
-        // 3. Reject legacy v1 and v2 frames
-        foreach (var legacyVersion in new[] { 1, 2 })
+        // 3. Reject legacy v1, v2, and v3 frames
+        foreach (var legacyVersion in new[] { 1, 2, 3 })
         {
             var json = $$$"""{"Version":{{{legacyVersion}}},"Type":1,"Payload":{"ClientVersion":"0.1.2"}}""";
             var utf8 = Encoding.UTF8.GetBytes(json);

@@ -129,6 +129,12 @@
                             IsEnabled="False"
                             Click="OnMcpSettingsClick" />
 
+                    <Button x:Name="RequestAuditButton"
+                            Content="{DynamicResource ActionRequestAudit}"
+                            Padding="12,5"
+                            Margin="8,0,0,4"
+                            Click="OnRequestAuditClick" />
+
                     <Border x:Name="McpStatusBadge"
                             Margin="8,0,0,4"
                             Padding="8,3"

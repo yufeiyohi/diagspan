@@ -22,6 +22,27 @@ public sealed class McpNetworkTests
     private static readonly DateTimeOffset BaseTime = new(2026, 12, 21, 12, 0, 0, TimeSpan.Zero);
 
     [Fact]
+    public void InternalLanHttp_RequiresExplicitModeAndPeers_UsesTemporaryTokenOnly()
+    {
+        var ip = IPAddress.Parse("10.20.30.8");
+        var options = new McpHostOptions { ListenAddress = ip, AllowedPeerIpv4 = "10.20.30.9/32" };
+        McpNetworkPolicy Validate(McpHostOptions o) => o.Validate(localAddressesProvider: () => [ip]);
+        Assert.Throws<ArgumentException>(() => Validate(options));
+        options = options with { AllowLanHttp = true };
+        const string url = "http://10.20.30.8:18765/mcp";
+        Assert.Contains(url, McpClientConfig.Build(url, true, allowLanHttp: true));
+        Assert.False(McpEndpointValidator.TryValidateAndCanonicalize(url, out _, out _));
+        Assert.False(McpEndpointValidator.TryValidateAndCanonicalize("http://203.0.113.8:18765/mcp", out _, out _, true));
+        var policy = Validate(options);
+        Assert.False(policy.UseTls);
+        Assert.False(policy.IsLoopback);
+        Assert.True(policy.IsRemoteAddressAllowed(IPAddress.Parse("10.20.30.9")));
+        Assert.False(policy.IsRemoteAddressAllowed(IPAddress.Parse("10.20.30.10")));
+        Assert.Throws<ArgumentException>(() => Validate(options with { AllowedPeerIpv4 = null }));
+        Assert.Throws<ArgumentException>(() => Validate(options with { PersistentTokenProvider = () => throw new InvalidOperationException() }));
+    }
+
+    [Fact]
     public void RequestLog_RingBufferCapsAt100_IsThreadSafe_AndEnforcesWhitelist()
     {
         var log = new McpRequestLog();

@@ -4,14 +4,18 @@ using System.Text.Json.Serialization;
 using DiagSpan.Core.Audit;
 using DiagSpan.Core.Overview;
 using DiagSpan.Core.Sessions;
+using DiagSpan.Core.Transport;
 
 namespace DiagSpan.Core.Protocol;
 
 public static class ProtocolConstants
 {
-    public const int CurrentVersion = 3;
+    public const int CurrentVersion = 4;
     public const int LengthPrefixBytes = 4;
     public const int MaxMessageBytes = 64 * 1024;
+    public const int MaxDetailsTotalBytes = 2 * 1024 * 1024;
+    public const int MaxDetailsChunkRawBytes = 36 * 1024;
+    public const int MaxDetailsChunkCount = 2048;
 }
 
 public enum ProtocolMessageType
@@ -28,6 +32,11 @@ public enum ProtocolMessageType
     OverviewAck = 10,
     ConnectConfirm = 11,
     ConnectReady = 12,
+    DetailsChunk = 13,
+    McpRefreshRequest = 14,
+    McpRefreshResponse = 15,
+    EndpointCheckRequest = 16,
+    EndpointCheckResponse = 17,
 }
 
 public sealed class ProtocolException : Exception
@@ -81,14 +90,46 @@ public sealed record ResumeResponsePayload(
 
 public sealed record OverviewSnapshotPayload(
     long RefreshSequence,
-    SystemOverview Overview);
+    SystemOverview Overview,
+    bool HasDetails = false,
+    string? RequestId = null);
 
 public sealed record OverviewAckPayload(
     long RefreshSequence,
     bool Accepted);
 
 public sealed record RefreshOverviewRequestPayload(
-    long RefreshSequence);
+    long RefreshSequence,
+    string? RequestId = null);
+
+public sealed record DetailsChunkPayload(
+    string SessionId,
+    long RefreshSequence,
+    int ChunkIndex,
+    int TotalChunks,
+    int TotalBytes,
+    string DataBase64);
+
+public sealed record McpRefreshRequestPayload(
+    long RefreshSequence,
+    string RequestId);
+
+public sealed record McpRefreshResponsePayload(
+    long RefreshSequence,
+    string RequestId,
+    bool Accepted,
+    string? ErrorCode = null);
+
+public sealed record EndpointCheckRequestPayload(
+    string RequestId,
+    string[] Targets,
+    string[] Methods);
+
+public sealed record EndpointCheckResponsePayload(
+    string RequestId,
+    bool Accepted,
+    ProbeResult[]? Results = null,
+    string? ErrorCode = null);
 
 public sealed record EndSessionPayload(
     SessionEndReason Reason);

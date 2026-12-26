@@ -1,6 +1,9 @@
+using System.Net;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading.RateLimiting;
+using DiagSpan.Core.Audit;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.Primitives;
@@ -11,6 +14,8 @@ internal sealed class McpSecurityGate
 {
     private const string McpPath = "/mcp";
     private const string BearerPrefix = "Bearer ";
+    private static readonly byte[] PeerIpNotAllowedJsonBytes =
+        """{"error":"PEER_IP_NOT_ALLOWED"}"""u8.ToArray();
 
     private readonly byte[] _expectedTokenSha256;
     private readonly long _maxRequestBodyBytes;
@@ -20,6 +25,8 @@ internal sealed class McpSecurityGate
     private readonly SemaphoreSlim _concurrencyGate;
     private readonly McpNetworkPolicy _networkPolicy;
     private readonly McpRequestLog? _requestLog;
+    private readonly IMcpRequestJournal? _auditJournal;
+    private readonly string? _auditSessionId;
     private int _boundPort;
 
     public McpSecurityGate(
@@ -30,7 +37,9 @@ internal sealed class McpSecurityGate
         RateLimiter rateLimiter,
         SemaphoreSlim concurrencyGate,
         McpNetworkPolicy? networkPolicy = null,
-        McpRequestLog? requestLog = null)
+        McpRequestLog? requestLog = null,
+        IMcpRequestJournal? auditJournal = null,
+        string? auditSessionId = null)
     {
         _expectedTokenSha256 = expectedTokenSha256 ?? throw new ArgumentNullException(nameof(expectedTokenSha256));
         _maxRequestBodyBytes = maxRequestBodyBytes;
@@ -40,6 +49,8 @@ internal sealed class McpSecurityGate
         _concurrencyGate = concurrencyGate ?? throw new ArgumentNullException(nameof(concurrencyGate));
         _networkPolicy = networkPolicy ?? McpNetworkPolicy.ValidateAndCreate(new McpHostOptions(), _timeProvider);
         _requestLog = requestLog;
+        _auditJournal = auditJournal;
+        _auditSessionId = auditSessionId;
     }
 
     public void SetBoundPort(int port)
@@ -59,7 +70,7 @@ internal sealed class McpSecurityGate
         // 1. Defense-in-depth connection remote IP verification (never trusts forwarded headers).
         if (!_networkPolicy.IsRemoteAddressAllowed(remoteIp, selfTestHeaders))
         {
-            Reject(context, StatusCodes.Status403Forbidden, httpOperation, McpRequestReasons.RemoteIpDenied, isSelfTest);
+            await RejectPeerIpNotAllowedAsync(context, httpOperation, isSelfTest).ConfigureAwait(false);
             return;
         }
 
@@ -176,7 +187,7 @@ internal sealed class McpSecurityGate
                 {
                     overrideStatusCode = StatusCodes.Status403Forbidden;
                     overrideReason = McpRequestReasons.RemoteIpDenied;
-                    context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                    await WritePeerIpNotAllowedResponseAsync(context).ConfigureAwait(false);
                     return;
                 }
 
@@ -247,6 +258,10 @@ internal sealed class McpSecurityGate
             var finalOperation = observation.Operation ?? httpOperation;
             var finalReason = overrideReason ?? McpRequestReasons.FromStatusCode(finalStatus, observation.IsToolError);
             RecordLog(finalOperation, finalStatus, finalReason, isSelfTest);
+            if (overrideStatusCode.HasValue || finalStatus >= StatusCodes.Status400BadRequest)
+            {
+                RecordAuditRejection(remoteIp, finalOperation, finalStatus, finalReason, isSelfTest);
+            }
         }
     }
 
@@ -292,16 +307,168 @@ internal sealed class McpSecurityGate
         return (true, buffer, replayStream);
     }
 
+    private async Task RejectPeerIpNotAllowedAsync(HttpContext context, string operation, bool isSelfTest)
+    {
+        RecordLog(operation, StatusCodes.Status403Forbidden, McpRequestReasons.RemoteIpDenied, isSelfTest);
+        RecordAuditRejection(
+            context.Connection.RemoteIpAddress,
+            operation,
+            StatusCodes.Status403Forbidden,
+            McpRequestReasons.RemoteIpDenied,
+            isSelfTest);
+        await WritePeerIpNotAllowedResponseAsync(context).ConfigureAwait(false);
+    }
+
+    private static async Task WritePeerIpNotAllowedResponseAsync(HttpContext context)
+    {
+        if (context.Response.HasStarted)
+        {
+            return;
+        }
+
+        context.Response.StatusCode = StatusCodes.Status403Forbidden;
+        context.Response.ContentType = "application/json; charset=utf-8";
+        context.Response.ContentLength = PeerIpNotAllowedJsonBytes.Length;
+
+        if (HttpMethods.IsHead(context.Request.Method))
+        {
+            return;
+        }
+
+        try
+        {
+            await context.Response.Body.WriteAsync(PeerIpNotAllowedJsonBytes, context.RequestAborted).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested)
+        {
+            // Client disconnected before reading the 403 body.
+        }
+    }
+
     private void Reject(HttpContext context, int statusCode, string operation, string reason, bool isSelfTest)
     {
         context.Response.StatusCode = statusCode;
         RecordLog(operation, statusCode, reason, isSelfTest);
+        RecordAuditRejection(context.Connection.RemoteIpAddress, operation, statusCode, reason, isSelfTest);
     }
 
     private void RecordLog(string operation, int statusCode, string reason, bool isSelfTest)
     {
         _requestLog?.Record(_timeProvider.GetUtcNow(), operation, statusCode, reason, isSelfTest);
     }
+
+    private void RecordAuditRejection(
+        IPAddress? remoteIp,
+        string operation,
+        int statusCode,
+        string reason,
+        bool isSelfTest)
+    {
+        if (_auditJournal is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var normalizedOperation = McpRequestOperations.NormalizeWhitelisted(operation);
+            var normalizedReason = McpRequestReasons.NormalizeWhitelisted(reason);
+            var trace = new RequestTrace
+            {
+                RequestId = RequestJournal.NewId(),
+                TimestampUtc = _timeProvider.GetUtcNow(),
+                Direction = "mcp_inbound",
+                SessionId = _auditSessionId,
+                DeviceId = null,
+                PeerIpv4 = FormatSocketPeerIpv4(remoteIp),
+                Method = normalizedOperation,
+                Fields = [],
+                Parameters = null,
+                CacheHit = false,
+                ReturnedFieldCount = 0,
+                InspectedCount = null,
+                Truncated = false,
+                Bytes = null,
+                DurationMs = null,
+                Result = MapAuditResult(statusCode, normalizedReason),
+                ErrorCode = MapAuditErrorCode(normalizedReason),
+                Initiator = isSelfTest ? "self_test" : "mcp_host",
+                AuthIdentity = statusCode == StatusCodes.Status401Unauthorized ? "unauthenticated" : "denied",
+            };
+
+            _auditJournal.Record(trace);
+        }
+        catch
+        {
+            // Persistent audit failures must never interfere with security rejections.
+        }
+    }
+
+    private static string? FormatSocketPeerIpv4(IPAddress? remoteIp)
+    {
+        if (remoteIp is null)
+        {
+            return null;
+        }
+
+        if (remoteIp.AddressFamily == AddressFamily.InterNetwork)
+        {
+            return remoteIp.ToString();
+        }
+
+        if (remoteIp.IsIPv4MappedToIPv6)
+        {
+            return remoteIp.MapToIPv4().ToString();
+        }
+
+        return null;
+    }
+
+    private static string MapAuditResult(int statusCode, string normalizedReason)
+    {
+        if (statusCode == StatusCodes.Status504GatewayTimeout
+            || string.Equals(normalizedReason, McpRequestReasons.Timeout, StringComparison.Ordinal)
+            || string.Equals(normalizedReason, McpRequestReasons.RequestTimeout, StringComparison.Ordinal))
+        {
+            return "Timeout";
+        }
+
+        if (statusCode == StatusCodes.Status500InternalServerError
+            || statusCode == 499
+            || string.Equals(normalizedReason, McpRequestReasons.NotReady, StringComparison.Ordinal)
+            || string.Equals(normalizedReason, McpRequestReasons.InternalError, StringComparison.Ordinal)
+            || string.Equals(normalizedReason, McpRequestReasons.ServerError, StringComparison.Ordinal)
+            || string.Equals(normalizedReason, McpRequestReasons.ClientAborted, StringComparison.Ordinal))
+        {
+            return "Failed";
+        }
+
+        return "Denied";
+    }
+
+    private static string MapAuditErrorCode(string normalizedReason) => normalizedReason switch
+    {
+        McpRequestReasons.RemoteIpDenied => "PEER_IP_NOT_ALLOWED",
+        McpRequestReasons.MissingToken => "MISSING_TOKEN",
+        McpRequestReasons.InvalidToken => "INVALID_TOKEN",
+        McpRequestReasons.HostRejected => "HOST_REJECTED",
+        McpRequestReasons.OriginRejected => "ORIGIN_REJECTED",
+        McpRequestReasons.QueryNotAllowed => "QUERY_NOT_ALLOWED",
+        McpRequestReasons.PathNotFound => "PATH_NOT_FOUND",
+        McpRequestReasons.MethodNotAllowed => "METHOD_NOT_ALLOWED",
+        McpRequestReasons.RateLimited => "RATE_LIMITED",
+        McpRequestReasons.PayloadTooLarge => "PAYLOAD_TOO_LARGE",
+        McpRequestReasons.ConcurrencyLimited => "CONCURRENCY_LIMITED",
+        McpRequestReasons.NotReady => "NOT_READY",
+        McpRequestReasons.NotAcceptable => "NOT_ACCEPTABLE",
+        McpRequestReasons.UnsupportedMediaType => "UNSUPPORTED_MEDIA_TYPE",
+        McpRequestReasons.BadRequest => "BAD_REQUEST",
+        McpRequestReasons.RequestTimeout => "REQUEST_TIMEOUT",
+        McpRequestReasons.Timeout => "TIMEOUT",
+        McpRequestReasons.ClientAborted => "CLIENT_ABORTED",
+        McpRequestReasons.InternalError => "INTERNAL_ERROR",
+        _ => "REQUEST_DENIED",
+    };
 
     private AuthResult EvaluateAuthorization(StringValues authorizationHeaders)
     {

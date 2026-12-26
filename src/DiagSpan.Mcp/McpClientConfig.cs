@@ -18,9 +18,9 @@ public static class McpClientConfig
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
     };
 
-    public static string Build(string endpoint, bool workBuddy)
+    public static string Build(string endpoint, bool workBuddy, bool allowLanHttp = false)
     {
-        if (!McpEndpointValidator.TryValidateAndCanonicalize(endpoint, out _, out var canonicalUrl))
+        if (!McpEndpointValidator.TryValidateAndCanonicalize(endpoint, out _, out var canonicalUrl, allowLanHttp))
         {
             throw new ArgumentException(
                 "Endpoint must be a valid loopback HTTP URL or explicit RFC1918 IP HTTPS URL with exact '/mcp' path and no userinfo, query, or fragment.",

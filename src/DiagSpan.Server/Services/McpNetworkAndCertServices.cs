@@ -13,6 +13,7 @@ internal enum McpListenMode
     LoopbackIPv4 = 0,
     LoopbackIPv6 = 1,
     LanRemoteHttps = 2,
+    LanRemoteHttp = 3,
 }
 
 internal sealed record McpHttpsCertificateChoice(
@@ -104,6 +105,8 @@ internal static class McpNetworkAndCertServices
         {
             McpListenMode.LoopbackIPv4 => McpSessionGrant.BuildLocalEndpointUrl(port),
             McpListenMode.LoopbackIPv6 => string.Create(CultureInfo.InvariantCulture, $"http://[::1]:{port}{McpSessionGrant.EndpointPath}"),
+            McpListenMode.LanRemoteHttp when listenAddress is not null && McpNetworkPolicy.IsRfc1918Ipv4(listenAddress)
+                => string.Create(CultureInfo.InvariantCulture, $"http://{listenAddress}:{port}{McpSessionGrant.EndpointPath}"),
             McpListenMode.LanRemoteHttps when listenAddress is not null && McpNetworkPolicy.IsRfc1918Ipv4(listenAddress)
                 => string.Create(CultureInfo.InvariantCulture, $"https://{listenAddress}:{port}{McpSessionGrant.EndpointPath}"),
             _ => string.Empty,

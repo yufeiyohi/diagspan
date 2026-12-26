@@ -8,6 +8,7 @@ using System.Windows.Controls;
 using DiagSpan.Client.Services;
 using DiagSpan.Core.Audit;
 using DiagSpan.Core.Configuration;
+using DiagSpan.Core.Overview;
 using DiagSpan.Core.Security;
 using DiagSpan.Core.Sessions;
 using DiagSpan.Core.Transport;
@@ -28,6 +29,7 @@ public partial class MainWindow : Window
     private X509Certificate2? _clientIdentityCert;
     private FileServerFingerprintPinStore? _pinStore;
     private WindowsSystemOverviewCollector? _activeCollector;
+    private RequestJournal? _activeJournal;
     private DiagSpanTlsClient? _client;
     private bool _activeSessionIncludesDiagnostics;
     private bool _activeSessionAllowsRemoteMcp;
@@ -277,6 +279,27 @@ public partial class MainWindow : Window
         {
             AllowRemoteMcpCheckBox.IsChecked = false;
         }
+        SyncConsentCheckBoxState(IsConsentEditableNow());
+    }
+
+    private void OnDetailScopeCheckChanged(object sender, RoutedEventArgs e)
+    {
+        if (_isInitializing)
+        {
+            return;
+        }
+
+        SyncConsentCheckBoxState(IsConsentEditableNow());
+    }
+
+    private void OnConnectivityMethodCheckChanged(object sender, RoutedEventArgs e)
+    {
+        if (_isInitializing)
+        {
+            return;
+        }
+
+        SyncConsentCheckBoxState(IsConsentEditableNow());
     }
 
     private void OnResetServerPinClick(object sender, RoutedEventArgs e)
@@ -386,6 +409,48 @@ public partial class MainWindow : Window
             AllowRemoteMcpCheckBox.IsChecked = false;
         }
 
+        var authorizedDetailScopes = includeExtendedDiagnostics
+            ? CaptureSelectedDetailScopes()
+            : DiagnosticScopes.None;
+
+        var allowLanHttp = allowRemoteMcp && AllowLanHttpCheckBox.IsChecked == true;
+        EventRedactionRules rules;
+        try
+        {
+            rules = EventRedactionRules.Parse(authorizedDetailScopes.HasFlag(DiagnosticScopes.Events) ? EventRulesTextBox.Text : null);
+        }
+        catch (ArgumentException)
+        {
+            ErrorTextBlock.Text = GetStr("EventRulesHint");
+            return;
+        }
+        ApprovedServices? services = null;
+        ApprovedEndpoint? approvedEndpoint = null;
+        if (authorizedDetailScopes.HasFlag(DiagnosticScopes.Connectivity))
+        {
+            var endpointResult = ApprovedEndpoint.TryCreate(
+                allowDns: ConnectivityAllowDnsCheckBox.IsChecked == true,
+                rawDomainName: ConnectivityDomainTextBox.Text,
+                allowTcp: ConnectivityAllowTcpCheckBox.IsChecked == true,
+                allowIcmp: ConnectivityAllowIcmpCheckBox.IsChecked == true,
+                rawPrivateIpv4: ConnectivityPrivateIpTextBox.Text,
+                rawTcpPort: ConnectivityTcpPortTextBox.Text);
+
+            if (!endpointResult.IsValid || endpointResult.Endpoint is null)
+            {
+                ErrorTextBlock.Text = MapApprovedEndpointError(endpointResult.Error);
+                return;
+            }
+
+            approvedEndpoint = endpointResult.Endpoint;
+            try { services = ApprovedServices.Parse(approvedEndpoint, AdditionalChecksTextBox.Text); }
+            catch (ArgumentException)
+            {
+                ErrorTextBlock.Text = GetStr("AdditionalChecksHint");
+                return;
+            }
+        }
+
         _isSubmitting = true;
         _cancelCurrentSubmitRequested = false;
         _activeSessionIncludesDiagnostics = includeExtendedDiagnostics;
@@ -394,8 +459,7 @@ public partial class MainWindow : Window
         ServerHostTextBox.IsEnabled = false;
         ServerPortTextBox.IsEnabled = false;
         ResetServerPinButton.IsEnabled = false;
-        EnableExtendedDiagnosticsCheckBox.IsEnabled = false;
-        AllowRemoteMcpCheckBox.IsEnabled = false;
+        SyncConsentCheckBoxState(canEditConsent: false);
         DisconnectButton.IsEnabled = true;
         DisconnectButton.Content = GetStr("ActionCancelRequest");
 
@@ -413,8 +477,28 @@ public partial class MainWindow : Window
             var targetHost = resolved?.Host ?? rawHost;
             var targetPort = resolved?.Port ?? port;
 
-            var collector = new WindowsSystemOverviewCollector(includeExtendedDiagnostics, allowRemoteMcp);
+            var collector = new WindowsSystemOverviewCollector(
+                includeExtendedDiagnostics,
+                allowRemoteMcp,
+                authorizedDetailScopes,
+                approvedEndpoint, approvedServices: services, redaction: rules, allowLanHttp: allowLanHttp);
             _activeCollector = collector;
+
+            // Only attach local RequestJournal to authorized diagnostic sessions; unauthorized basic sessions do not journal details.
+            RequestJournal? journal = null;
+            if (includeExtendedDiagnostics || authorizedDetailScopes != DiagnosticScopes.None)
+            {
+                try
+                {
+                    journal = new RequestJournal(ClientEnvironmentServices.GetRequestJournalDirectory());
+                }
+                catch
+                {
+                    journal = null;
+                }
+            }
+
+            _activeJournal = journal;
 
             var client = new DiagSpanTlsClient(
                 new DiagSpanClientOptions
@@ -425,6 +509,7 @@ public partial class MainWindow : Window
                     ClientVersion = _clientVersion,
                     PinStore = _pinStore,
                     ConfirmServerFingerprint = ConfirmServerFingerprintOnUiThread,
+                    Journal = journal,
                 },
                 collector);
 
@@ -459,6 +544,11 @@ public partial class MainWindow : Window
             ClientEnvironmentServices.SavePreferences(_preferences);
 
             UpdateUiForState(client.State, client.CurrentTaskKey);
+        }
+        catch
+        {
+            await DisposeCurrentClientAsync();
+            ErrorTextBlock.Text = GetStr("ErrorAuthGeneric");
         }
         finally
         {
@@ -519,7 +609,7 @@ public partial class MainWindow : Window
 
     private void OnClientStateChanged(DiagSpanTlsClient sourceClient, SessionState state, string taskKey)
     {
-        Dispatcher.BeginInvoke(() =>
+        Dispatcher.BeginInvoke(async () =>
         {
             // Ignore stale/late callbacks from any previous or disposed client instance.
             if (!ReferenceEquals(_client, sourceClient))
@@ -531,6 +621,17 @@ public partial class MainWindow : Window
             {
                 CancelReconnectLoop();
                 _connectedTargetDisplay = null;
+                if (!_isSubmitting)
+                {
+                    try
+                    {
+                        await DisposeCurrentClientAsync();
+                    }
+                    catch
+                    {
+                    }
+                }
+
                 ResetExtendedDiagnosticsOption();
                 ErrorTextBlock.Text = GetStr("StatusSessionEnded");
             }
@@ -610,9 +711,12 @@ public partial class MainWindow : Window
         var client = _client;
         var handler = _clientStateHandler;
         var collector = _activeCollector;
+        var journal = _activeJournal;
         _client = null;
         _clientStateHandler = null;
         _activeCollector = null;
+        _activeJournal = null;
+
         if (client is not null)
         {
             if (handler is not null)
@@ -624,15 +728,85 @@ public partial class MainWindow : Window
         }
 
         collector?.Dispose();
+
+        if (journal is not null)
+        {
+            try
+            {
+                await journal.DisposeAsync();
+            }
+            catch
+            {
+            }
+        }
     }
+
+    private DiagnosticScopes CaptureSelectedDetailScopes()
+    {
+        var scopes = DiagnosticScopes.None;
+        if (ScopeIdentityCheckBox.IsChecked == true) scopes |= DiagnosticScopes.Identity;
+        if (ScopeEventsCheckBox.IsChecked == true) scopes |= DiagnosticScopes.Events;
+        if (ScopeNetworkCheckBox.IsChecked == true) scopes |= DiagnosticScopes.Network;
+        if (ScopeSystemInfoCheckBox.IsChecked == true) scopes |= DiagnosticScopes.SystemInfo;
+        if (ScopeRefreshCheckBox.IsChecked == true) scopes |= DiagnosticScopes.Refresh;
+        if (ScopeConnectivityCheckBox.IsChecked == true) scopes |= DiagnosticScopes.Connectivity;
+        if (scopes.HasFlag(DiagnosticScopes.Events) && ScopeSecurityEventsCheckBox.IsChecked == true)
+            scopes |= DiagnosticScopes.SecurityEvents;
+        if (scopes.HasFlag(DiagnosticScopes.SystemInfo) && ScopeProcessArgumentsCheckBox.IsChecked == true)
+            scopes |= DiagnosticScopes.ProcessArguments;
+        return scopes;
+    }
+
+    private string MapApprovedEndpointError(ApprovedEndpointValidationError error) =>
+        error switch
+        {
+            ApprovedEndpointValidationError.NoMethodEnabled => GetStr("ErrorConnectivityNoMethod"),
+            ApprovedEndpointValidationError.InvalidDomainName => GetStr("ErrorConnectivityInvalidDomain"),
+            ApprovedEndpointValidationError.InvalidPrivateIpv4 => GetStr("ErrorConnectivityInvalidPrivateIpv4"),
+            ApprovedEndpointValidationError.InvalidTcpPort => GetStr("ErrorConnectivityInvalidTcpPort"),
+            _ => GetStr("ErrorConnectivityNoMethod"),
+        };
 
     private void ResetExtendedDiagnosticsOption()
     {
         _activeSessionIncludesDiagnostics = false;
         _activeSessionAllowsRemoteMcp = false;
-        EnableExtendedDiagnosticsCheckBox.IsChecked = false;
-        AllowRemoteMcpCheckBox.IsChecked = false;
-        AllowRemoteMcpCheckBox.IsEnabled = false;
+
+        var wasInitializing = _isInitializing;
+        _isInitializing = true;
+        try
+        {
+            EnableExtendedDiagnosticsCheckBox.IsChecked = false;
+            AllowRemoteMcpCheckBox.IsChecked = false;
+            AllowLanHttpCheckBox.IsChecked = false;
+            AllowLanHttpCheckBox.IsEnabled = false;
+            ScopeSecurityEventsCheckBox.IsChecked = false;
+            ScopeProcessArgumentsCheckBox.IsChecked = false;
+            EventRulesTextBox.Clear();
+            AdditionalChecksTextBox.Clear();
+            AllowRemoteMcpCheckBox.IsEnabled = false;
+
+            ScopeIdentityCheckBox.IsChecked = false;
+            ScopeEventsCheckBox.IsChecked = false;
+            ScopeNetworkCheckBox.IsChecked = false;
+            ScopeSystemInfoCheckBox.IsChecked = false;
+            ScopeRefreshCheckBox.IsChecked = false;
+            ScopeConnectivityCheckBox.IsChecked = false;
+
+            ConnectivityAllowDnsCheckBox.IsChecked = false;
+            ConnectivityAllowTcpCheckBox.IsChecked = false;
+            ConnectivityAllowIcmpCheckBox.IsChecked = false;
+            ConnectivityDomainTextBox.Text = string.Empty;
+            ConnectivityPrivateIpTextBox.Text = string.Empty;
+            ConnectivityTcpPortTextBox.Text = string.Empty;
+            ConnectivityConfigPanel.Visibility = Visibility.Collapsed;
+        }
+        finally
+        {
+            _isInitializing = wasInitializing;
+        }
+
+        SyncConsentCheckBoxState(IsConsentEditableNow());
     }
 
     private bool IsConsentEditableNow()
@@ -644,13 +818,74 @@ public partial class MainWindow : Window
     private void SyncConsentCheckBoxState(bool canEditConsent)
     {
         var diagnosticsChecked = EnableExtendedDiagnosticsCheckBox.IsChecked == true;
-        if (!diagnosticsChecked && AllowRemoteMcpCheckBox.IsChecked == true)
+        var wasInitializing = _isInitializing;
+        _isInitializing = true;
+        try
         {
-            AllowRemoteMcpCheckBox.IsChecked = false;
-        }
+            if (!diagnosticsChecked)
+            {
+                AllowRemoteMcpCheckBox.IsChecked = false;
+                ScopeIdentityCheckBox.IsChecked = false;
+                ScopeEventsCheckBox.IsChecked = false;
+                ScopeNetworkCheckBox.IsChecked = false;
+                ScopeSystemInfoCheckBox.IsChecked = false;
+                ScopeRefreshCheckBox.IsChecked = false;
+                ScopeConnectivityCheckBox.IsChecked = false;
+            }
 
-        EnableExtendedDiagnosticsCheckBox.IsEnabled = canEditConsent;
-        AllowRemoteMcpCheckBox.IsEnabled = canEditConsent && diagnosticsChecked;
+            var connectivityChecked = diagnosticsChecked && ScopeConnectivityCheckBox.IsChecked == true;
+            if (!connectivityChecked)
+            {
+                ConnectivityAllowDnsCheckBox.IsChecked = false;
+                ConnectivityAllowTcpCheckBox.IsChecked = false;
+                ConnectivityAllowIcmpCheckBox.IsChecked = false;
+                ConnectivityDomainTextBox.Text = string.Empty;
+                ConnectivityPrivateIpTextBox.Text = string.Empty;
+                ConnectivityTcpPortTextBox.Text = string.Empty;
+            }
+
+            EnableExtendedDiagnosticsCheckBox.IsEnabled = canEditConsent;
+            AllowRemoteMcpCheckBox.IsEnabled = canEditConsent && diagnosticsChecked;
+
+            var canEditDetails = canEditConsent && diagnosticsChecked;
+            ScopeIdentityCheckBox.IsEnabled = canEditDetails;
+            AllowLanHttpCheckBox.IsEnabled = canEditDetails && AllowRemoteMcpCheckBox.IsChecked == true;
+            if (AllowRemoteMcpCheckBox.IsChecked != true) AllowLanHttpCheckBox.IsChecked = false;
+            ScopeSecurityEventsCheckBox.IsEnabled = canEditDetails && ScopeEventsCheckBox.IsChecked == true;
+            ScopeProcessArgumentsCheckBox.IsEnabled = canEditDetails && ScopeSystemInfoCheckBox.IsChecked == true;
+            EventRulesPanel.Visibility = ScopeEventsCheckBox.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+            EventRulesTextBox.IsEnabled = canEditDetails;
+            if (ScopeEventsCheckBox.IsChecked != true)
+            {
+                ScopeSecurityEventsCheckBox.IsChecked = false;
+                EventRulesTextBox.Clear();
+            }
+            if (ScopeSystemInfoCheckBox.IsChecked != true) ScopeProcessArgumentsCheckBox.IsChecked = false;
+            ScopeEventsCheckBox.IsEnabled = canEditDetails;
+            ScopeNetworkCheckBox.IsEnabled = canEditDetails;
+            ScopeSystemInfoCheckBox.IsEnabled = canEditDetails;
+            ScopeRefreshCheckBox.IsEnabled = canEditDetails;
+            ScopeConnectivityCheckBox.IsEnabled = canEditDetails;
+
+            ConnectivityConfigPanel.Visibility = connectivityChecked ? Visibility.Visible : Visibility.Collapsed;
+            var canEditConnectivity = canEditDetails && connectivityChecked;
+            AdditionalChecksTextBox.IsEnabled = canEditConnectivity;
+            if (!connectivityChecked) AdditionalChecksTextBox.Clear();
+            ConnectivityAllowDnsCheckBox.IsEnabled = canEditConnectivity;
+            ConnectivityAllowTcpCheckBox.IsEnabled = canEditConnectivity;
+            ConnectivityAllowIcmpCheckBox.IsEnabled = canEditConnectivity;
+
+            var allowDns = connectivityChecked && ConnectivityAllowDnsCheckBox.IsChecked == true;
+            var allowTcp = connectivityChecked && ConnectivityAllowTcpCheckBox.IsChecked == true;
+            var allowIcmp = connectivityChecked && ConnectivityAllowIcmpCheckBox.IsChecked == true;
+            ConnectivityDomainTextBox.IsEnabled = canEditConnectivity && allowDns;
+            ConnectivityPrivateIpTextBox.IsEnabled = canEditConnectivity && (allowTcp || allowIcmp);
+            ConnectivityTcpPortTextBox.IsEnabled = canEditConnectivity && allowTcp;
+        }
+        finally
+        {
+            _isInitializing = wasInitializing;
+        }
     }
 
     private void UpdateUiForState(SessionState state, string taskKey)

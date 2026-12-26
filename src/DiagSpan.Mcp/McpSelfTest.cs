@@ -87,14 +87,15 @@ public static class McpSelfTest
     public static async Task<McpSelfTestResult> RunAsync(
         string endpoint,
         string token,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool allowLanHttp = false)
     {
         if (cancellationToken.IsCancellationRequested)
         {
             return Fail(StageValidate, 0, ReasonCancelled);
         }
 
-        if (!McpEndpointValidator.TryValidateAndCanonicalize(endpoint, out var endpointUri, out _) || endpointUri is null)
+        if (!McpEndpointValidator.TryValidateAndCanonicalize(endpoint, out var endpointUri, out _, allowLanHttp) || endpointUri is null)
         {
             return Fail(StageValidate, 0, ReasonInvalidEndpoint);
         }
@@ -596,6 +597,20 @@ public static class McpSelfTest
             && nameProp.ValueKind == JsonValueKind.String
             && !string.IsNullOrWhiteSpace(nameProp.GetString());
 
+    private static readonly HashSet<string> ExpectedBuiltInTools = new(StringComparer.Ordinal)
+    {
+        "list_devices",
+        "get_overview",
+        "get_network_diagnostics",
+        "get_system_diagnostics",
+        "get_events",
+        "refresh_snapshot",
+        "get_refresh_status",
+        "run_connectivity_test",
+        "get_request_logs",
+        "get_request_detail",
+    };
+
     private static bool ValidateBuiltInToolsList(JsonElement root)
     {
         if (!root.TryGetProperty("result", out var result)
@@ -607,13 +622,12 @@ public static class McpSelfTest
         }
 
         var count = 0;
-        var hasListDevices = false;
-        var hasGetOverview = false;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
 
         foreach (var tool in tools.EnumerateArray())
         {
             count++;
-            if (count > 2
+            if (count > ExpectedBuiltInTools.Count
                 || tool.ValueKind != JsonValueKind.Object
                 || !tool.TryGetProperty("name", out var nameProp)
                 || nameProp.ValueKind != JsonValueKind.String)
@@ -621,20 +635,14 @@ public static class McpSelfTest
                 return false;
             }
 
-            switch (nameProp.GetString())
+            var name = nameProp.GetString();
+            if (name is null || !ExpectedBuiltInTools.Contains(name) || !seen.Add(name))
             {
-                case "list_devices" when !hasListDevices:
-                    hasListDevices = true;
-                    break;
-                case "get_overview" when !hasGetOverview:
-                    hasGetOverview = true;
-                    break;
-                default:
-                    return false;
+                return false;
             }
         }
 
-        return count == 2 && hasListDevices && hasGetOverview;
+        return count == ExpectedBuiltInTools.Count && seen.Count == ExpectedBuiltInTools.Count;
     }
 
     private static bool IsValidBearerToken(string? token)

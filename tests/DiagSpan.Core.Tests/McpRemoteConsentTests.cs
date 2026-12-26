@@ -27,7 +27,7 @@ public sealed class McpRemoteConsentTests
     [Fact]
     public async Task SystemOverview_RemoteMcpConsent_DefaultsFalse_OmitsFalseOnWire_AndRoundTripsTrueInProtocolV3()
     {
-        Assert.Equal(3, ProtocolConstants.CurrentVersion);
+        Assert.Equal(4, ProtocolConstants.CurrentVersion);
 
         // 1. Default omitted value is false and must not serialize "RemoteMcpConsent"
         var defaultOverview = CreateOverview(KeyA, "PC-DEFAULT", BaseTime, withDiagnostics: true);
@@ -39,7 +39,7 @@ public sealed class McpRemoteConsentTests
         var defaultEnvelope = BoundedMessageFramer.CreateEnvelope(
             ProtocolMessageType.OverviewSnapshot,
             new OverviewSnapshotPayload(0, defaultOverview));
-        Assert.Equal(3, defaultEnvelope.Version);
+        Assert.Equal(4, defaultEnvelope.Version);
         Assert.False(defaultEnvelope.Payload.GetProperty("Overview").TryGetProperty("RemoteMcpConsent", out _));
 
         // 2. Explicit false must also omit "RemoteMcpConsent" for strict v3 backward compatibility
@@ -430,11 +430,12 @@ public sealed class McpRemoteConsentTests
 
         var listFieldNames = devices[0].EnumerateObject().Select(p => p.Name).OrderBy(n => n, StringComparer.Ordinal).ToArray();
         Assert.Equal(
-            new[] { "clientVersion", "collectedAtUtc", "deviceId", "osArchitecture", "windowsMajorVersion" },
+            new[] { "clientVersion", "collectedAtUtc", "deviceId", "hostname", "lastSeenUtc", "osArchitecture", "windowsMajorVersion" },
             listFieldNames);
+        Assert.Equal(JsonValueKind.Null, devices[0].GetProperty("hostname").ValueKind);
         Assert.DoesNotContain("remoteMcpConsent", listRaw, StringComparison.OrdinalIgnoreCase);
 
-        // 2. get_overview returns exact existing schema (no remoteMcpConsent field added)
+        // 2. get_overview returns exact whitelisted schema (no remoteMcpConsent field added; identity restricted by default)
         var (overviewPayload, overviewRaw) = await CallMcpToolAsync(httpClient, host, "get_overview", new { deviceId = remoteDeviceIdB });
         var overviewFieldNames = overviewPayload.EnumerateObject().Select(p => p.Name).OrderBy(n => n, StringComparer.Ordinal).ToArray();
         Assert.Equal(
@@ -444,12 +445,18 @@ public sealed class McpRemoteConsentTests
                 "collectedAtUtc",
                 "deviceId",
                 "diagnostics",
+                "domainName",
+                "hostname",
+                "lastBootTime",
                 "osArchitecture",
+                "snapshotAgeSeconds",
                 "uptimeSeconds",
                 "windowsBuild",
                 "windowsMajorVersion",
             },
             overviewFieldNames);
+        Assert.Equal(JsonValueKind.Null, overviewPayload.GetProperty("hostname").GetProperty("value").ValueKind);
+        Assert.Equal("RestrictedByPolicy", overviewPayload.GetProperty("hostname").GetProperty("status").GetString());
         Assert.Equal(JsonValueKind.Object, overviewPayload.GetProperty("diagnostics").ValueKind);
         Assert.DoesNotContain("remoteMcpConsent", overviewRaw, StringComparison.OrdinalIgnoreCase);
 
@@ -798,6 +805,19 @@ public sealed class McpRemoteConsentTests
         }
 
         return trimmed;
+    }
+
+    [Fact]
+    public void InternalDiagnostic_HttpsGrantDoesNotImplyLanHttpConsent()
+    {
+        var overview = CreateOverview("old", "test", BaseTime, remoteMcpConsent: true);
+        var session = CreateSession("s1", KeyA, "test", SessionState.Connected, BaseTime.AddHours(1), overview);
+        var clock = new TestTimeProvider(BaseTime);
+        Assert.True(new McpSessionGrant(clock, true).IsEligibleForMcp(session));
+        var grant = new McpSessionGrant(clock, requireRemoteConsent: true, requireHttpConsent: true);
+        Assert.False(grant.IsEligibleForMcp(session));
+        Assert.True(grant.IsEligibleForMcp(session with { LatestOverview = overview with { LanHttpConsent = true } }));
+        Assert.False(grant.IsEligibleForMcp(session with { LatestOverview = overview with { RemoteMcpConsent = false, LanHttpConsent = true } }));
     }
 
     private static DeviceSessionSnapshot CreateSession(

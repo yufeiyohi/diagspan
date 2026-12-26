@@ -40,13 +40,15 @@ public sealed class McpSessionGrant
     private readonly object _sync = new();
     private readonly TimeProvider _timeProvider;
     private readonly bool _requireRemoteConsent;
+    private readonly bool _requireHttpConsent;
     private bool _isActive;
     private FrozenDictionary<string, long> _grantedSessionGenerations = FrozenDictionary<string, long>.Empty;
 
-    public McpSessionGrant(TimeProvider? timeProvider = null, bool requireRemoteConsent = false)
+    public McpSessionGrant(TimeProvider? timeProvider = null, bool requireRemoteConsent = false, bool requireHttpConsent = false)
     {
         _timeProvider = timeProvider ?? TimeProvider.System;
-        _requireRemoteConsent = requireRemoteConsent;
+        _requireRemoteConsent = requireRemoteConsent || requireHttpConsent;
+        _requireHttpConsent = requireHttpConsent;
     }
 
     public bool RequireRemoteConsent => _requireRemoteConsent;
@@ -79,7 +81,7 @@ public sealed class McpSessionGrant
     public static bool IsEligibleForMcp(
         DeviceSessionSnapshot? snapshot,
         DateTimeOffset nowUtc,
-        bool requireRemoteConsent)
+        bool requireRemoteConsent, bool requireHttpConsent = false)
         => snapshot is not null
             && !string.IsNullOrWhiteSpace(snapshot.SessionId)
             && snapshot.State == SessionState.Connected
@@ -87,10 +89,11 @@ public sealed class McpSessionGrant
             && snapshot.OfflineSinceUtc is null
             && nowUtc < snapshot.ExpiresAtUtc
             && snapshot.LatestOverview is { Diagnostics: not null }
-            && (!requireRemoteConsent || snapshot.LatestOverview.RemoteMcpConsent);
+            && (!(requireRemoteConsent || requireHttpConsent) || snapshot.LatestOverview.RemoteMcpConsent)
+            && (!requireHttpConsent || snapshot.LatestOverview.LanHttpConsent);
 
     public bool IsEligibleForMcp(DeviceSessionSnapshot? snapshot)
-        => IsEligibleForMcp(snapshot, _timeProvider.GetUtcNow(), _requireRemoteConsent);
+        => IsEligibleForMcp(snapshot, _timeProvider.GetUtcNow(), _requireRemoteConsent, _requireHttpConsent);
 
     public static IReadOnlyList<DeviceSessionSnapshot> GetSelectableOnlineSessions(
         IReadOnlyList<DeviceSessionSnapshot> currentSessions,
@@ -100,7 +103,7 @@ public sealed class McpSessionGrant
     public static IReadOnlyList<DeviceSessionSnapshot> GetSelectableOnlineSessions(
         IReadOnlyList<DeviceSessionSnapshot> currentSessions,
         DateTimeOffset nowUtc,
-        bool requireRemoteConsent)
+        bool requireRemoteConsent, bool requireHttpConsent = false)
     {
         ArgumentNullException.ThrowIfNull(currentSessions);
 
@@ -113,7 +116,7 @@ public sealed class McpSessionGrant
         var selectable = new List<DeviceSessionSnapshot>();
         foreach (var session in currentSessions)
         {
-            if (IsEligibleForMcp(session, nowUtc, requireRemoteConsent) && seen.Add(session!.SessionId))
+            if (IsEligibleForMcp(session, nowUtc, requireRemoteConsent, requireHttpConsent) && seen.Add(session!.SessionId))
             {
                 selectable.Add(session);
             }
@@ -125,7 +128,7 @@ public sealed class McpSessionGrant
 
     public IReadOnlyList<DeviceSessionSnapshot> GetSelectableOnlineSessions(
         IReadOnlyList<DeviceSessionSnapshot> currentSessions)
-        => GetSelectableOnlineSessions(currentSessions, _timeProvider.GetUtcNow(), _requireRemoteConsent);
+        => GetSelectableOnlineSessions(currentSessions, _timeProvider.GetUtcNow(), _requireRemoteConsent, _requireHttpConsent);
 
     public McpGrantActivationResult Activate(
         IEnumerable<string>? selectedSessionIds,
@@ -179,7 +182,7 @@ public sealed class McpSessionGrant
             {
                 if (session is not null
                     && requestedIds.Contains(session.SessionId)
-                    && IsEligibleForMcp(session, nowUtc, _requireRemoteConsent))
+                    && IsEligibleForMcp(session, nowUtc, _requireRemoteConsent, _requireHttpConsent))
                 {
                     eligibleGenerations.TryAdd(session.SessionId, session.ConnectionGeneration);
                 }
@@ -388,7 +391,7 @@ public sealed class McpSessionGrant
         DeviceSessionSnapshot? snapshot,
         FrozenDictionary<string, long> grantedSessionGenerations,
         DateTimeOffset nowUtc)
-        => IsEligibleForMcp(snapshot, nowUtc, _requireRemoteConsent)
+        => IsEligibleForMcp(snapshot, nowUtc, _requireRemoteConsent, _requireHttpConsent)
             && grantedSessionGenerations.TryGetValue(snapshot!.SessionId, out var grantedGeneration)
             && snapshot.ConnectionGeneration == grantedGeneration;
 

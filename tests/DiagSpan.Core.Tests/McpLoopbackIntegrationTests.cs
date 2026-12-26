@@ -79,18 +79,34 @@ public sealed class McpLoopbackIntegrationTests
         using var listDoc = JsonDocument.Parse(ExtractJsonRpcBody(listBody));
         var tools = listDoc.RootElement.GetProperty("result").GetProperty("tools").EnumerateArray().ToList();
 
-        Assert.Equal(2, tools.Count);
+        Assert.Equal(10, tools.Count);
         var byName = tools.ToDictionary(t => t.GetProperty("name").GetString()!, StringComparer.Ordinal);
-        Assert.True(byName.ContainsKey("list_devices"));
-        Assert.True(byName.ContainsKey("get_overview"));
+        var expectedToolNames = new[]
+        {
+            "get_events",
+            "get_network_diagnostics",
+            "get_overview",
+            "get_refresh_status",
+            "get_request_detail",
+            "get_request_logs",
+            "get_system_diagnostics",
+            "list_devices",
+            "refresh_snapshot",
+            "run_connectivity_test",
+        };
+        Assert.Equal(expectedToolNames, byName.Keys.OrderBy(static k => k, StringComparer.Ordinal).ToArray());
 
         foreach (var tool in tools)
         {
+            var name = tool.GetProperty("name").GetString()!;
             var annotations = tool.GetProperty("annotations");
             Assert.True(annotations.GetProperty("readOnlyHint").GetBoolean());
             Assert.False(annotations.GetProperty("destructiveHint").GetBoolean());
-            Assert.True(annotations.GetProperty("idempotentHint").GetBoolean());
-            Assert.False(annotations.GetProperty("openWorldHint").GetBoolean());
+
+            var expectIdempotent = name is not ("refresh_snapshot" or "run_connectivity_test");
+            var expectOpenWorld = name == "run_connectivity_test";
+            Assert.Equal(expectIdempotent, annotations.GetProperty("idempotentHint").GetBoolean());
+            Assert.Equal(expectOpenWorld, annotations.GetProperty("openWorldHint").GetBoolean());
         }
 
         var getOverviewSchema = byName["get_overview"].GetProperty("inputSchema");

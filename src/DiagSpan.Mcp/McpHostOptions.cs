@@ -1,5 +1,8 @@
 using System.Net;
 using System.Security.Cryptography.X509Certificates;
+using DiagSpan.Core.Audit;
+using DiagSpan.Core.Overview;
+using DiagSpan.Core.Transport;
 
 namespace DiagSpan.Mcp;
 
@@ -7,10 +10,20 @@ public sealed record McpHostOptions
 {
     public int Port { get; init; }
     public IPAddress ListenAddress { get; init; } = IPAddress.Loopback;
+    public bool AllowLanHttp { get; init; }
     public IPAddress? AllowedRemoteAddress { get; init; }
+    public string? AllowedPeerIpv4 { get; init; }
     public X509Certificate2? ServerCertificate { get; init; }
     public Func<string>? PersistentTokenProvider { get; init; }
     public McpRequestLog? RequestLog { get; init; }
+    public DiagnosticScopes AllowedScopes { get; init; } = DiagnosticScopes.None;
+    public bool AllowAudit { get; init; }
+    public bool AllowAuditDetail { get; init; }
+    public RequestJournal? Journal { get; init; }
+    internal IMcpRequestJournal? AuditJournalOverride { get; init; }
+    public Func<string, long, string, CancellationToken, Task<bool>>? Refresh { get; init; }
+    public Func<string, long, string, string[], string[], CancellationToken, Task<ProbeResult[]?>>? Check { get; init; }
+    public TimeSpan SnapshotLifetime { get; init; } = TimeSpan.FromMinutes(15);
     public long MaxRequestBodyBytes { get; init; } = 64 * 1024;
     public int MaxConcurrentRequests { get; init; } = 8;
     public int MaxConcurrentConnections { get; init; } = 32;
@@ -27,6 +40,11 @@ public sealed record McpHostOptions
         if (Port is < 0 or > 65535)
         {
             throw new ArgumentOutOfRangeException(nameof(Port), "Port must be between 0 and 65535.");
+        }
+
+        if (SnapshotLifetime <= TimeSpan.Zero || SnapshotLifetime > TimeSpan.FromDays(1))
+        {
+            throw new ArgumentOutOfRangeException(nameof(SnapshotLifetime), "SnapshotLifetime must be between 1ms and 24 hours.");
         }
 
         if (MaxRequestBodyBytes <= 0 || MaxRequestBodyBytes > 1024 * 1024)

@@ -36,7 +36,19 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: '10.0.405'
+      - name: Verify and record .NET SDK
+        shell: pwsh
+        run: |
+          dotnet --info | Tee-Object -FilePath dotnet-info.txt
+          if ($LASTEXITCODE -ne 0) { throw "dotnet --info failed with exit code $LASTEXITCODE" }
+          $expectedSdk = (Get-Content -Raw global.json | ConvertFrom-Json).sdk.version
+          if ([string]::IsNullOrWhiteSpace($expectedSdk)) { throw 'Missing sdk.version in global.json' }
+          $actualSdkOutput = dotnet --version
+          if ($LASTEXITCODE -ne 0) { throw "dotnet --version failed with exit code $LASTEXITCODE" }
+          $actualSdk = ($actualSdkOutput | Out-String).Trim()
+          "Resolved .NET SDK: $actualSdk (global.json: $expectedSdk)" | Tee-Object -FilePath dotnet-info.txt -Append
+          if ($actualSdk -cne $expectedSdk) { throw "Expected .NET SDK $expectedSdk, got $actualSdk" }
       - name: Check project and tag versions
         shell: pwsh
         run: |
@@ -65,7 +77,6 @@ jobs:
         run: |
           New-Item -ItemType Directory -Path dist | Out-Null
           $expectedFileVersion = "$env:APP_NUMERIC_VERSION.0"
-          $isPrerelease = $env:APP_VERSION -clike '*-beta.*'
           $expectedProductPattern = "^$([regex]::Escape($env:APP_VERSION))(?:\+[0-9a-fA-F]+)?$"
           foreach ($role in 'Client', 'Server') {
             $project = "DiagSpan.$role"
@@ -73,10 +84,25 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $file = Get-Item "artifacts/$role/$project.exe"
             if ($file.Length -le 0 -or $file.VersionInfo.FileVersion -cne $expectedFileVersion) { throw "Invalid $project output" }
-            if ($isPrerelease -and $file.VersionInfo.ProductVersion -cnotmatch $expectedProductPattern) { throw "Invalid $project product version" }
+            if ($file.VersionInfo.ProductVersion -cnotmatch $expectedProductPattern) { throw "Invalid $project product version" }
             Copy-Item $file.FullName dist/
             $hash = (Get-FileHash "dist/$project.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $project.exe" | Add-Content dist/SHA256SUMS.txt -Encoding ascii
+            $runtimeConfig = Get-Content -Raw "src/$project/bin/Release/net10.0-windows/win-x64/$project.runtimeconfig.json" | ConvertFrom-Json
+            $frameworks = @($runtimeConfig.runtimeOptions.includedFrameworks)
+            if (-not $runtimeConfig.runtimeOptions.includedFrameworks -or $frameworks.Count -eq 0) {
+              throw "Missing includedFrameworks in $project.runtimeconfig.json"
+            }
+            foreach ($fw in $frameworks) {
+              if ([string]::IsNullOrWhiteSpace($fw.name) -or [string]::IsNullOrWhiteSpace($fw.version)) {
+                throw "Invalid includedFrameworks entry in $project.runtimeconfig.json"
+              }
+            }
+            if (-not ($frameworks | Where-Object { $_.name -ceq 'Microsoft.NETCore.App' })) {
+              throw "Missing Microsoft.NETCore.App in $project.runtimeconfig.json"
+            }
+            $fwList = ($frameworks | ForEach-Object { "$($_.name) $($_.version)" }) -join ', '
+            "Published $project.exe | SHA256: $hash | includedFrameworks: $fwList" | Tee-Object -FilePath dotnet-info.txt -Append
           }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -85,6 +111,14 @@ jobs:
           if-no-files-found: error
           retention-days: 5
           compression-level: 0
+      - name: Upload .NET SDK and runtime info
+        if: (success() || failure()) && hashFiles('dotnet-info.txt') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: DiagSpan-dotnet-info
+          path: dotnet-info.txt
+          if-no-files-found: error
+          retention-days: 5
 
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
@@ -122,8 +156,15 @@ jobs:
             exit 1
           fi
           preview=false
-          if [[ $tag == v0.* || $tag == *-beta.* ]]; then preview=true; fi
-          release_body="Windows 11 x64 · self-contained, unsigned builds. Use only on authorized devices. Protocol v3 requires upgrading Server and Client together and uses automatic per-installation mTLS (no trusted TLS certificate required). Local read-only MCP (127.0.0.1) is off by default and requires explicit client opt-in plus per-run server session authorization. Back up server storage before migrating folders, and do not open a pre-migration database with an older Server build. Commit: $GITHUB_SHA"
+          # v0.2.0 is the approved stable baseline. Keep other 0.x tags and all betas in preview.
+          if [[ ( $tag == v0.* && $tag != v0.2.0 ) || $tag == *-beta.* ]]; then preview=true; fi
+          release_body="Windows 11 x64 · self-contained, unsigned builds. Use only on authorized devices.
+
+          **Upgrade Server and Client together.** Protocol v4 uses per-installation mTLS and rejects v1/v2/v3. Back up server storage before migrating. Do not open a pre-migration database with an older Server build.
+
+          Includes consent-based diagnostics, event summaries, on-demand refresh, request auditing and ten read-only MCP tools. MCP is off by default. Prefer loopback or LAN HTTPS. Optional LAN HTTP transmits the temporary token and data in cleartext; use only on an isolated test network.
+
+          Commit: $GITHUB_SHA"
           rid=$(gh api --method POST "$releases" -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" \
             -f name="DiagSpan $tag" -F draft=true -F prerelease="$preview" -F generate_release_notes=true \
             -f body="$release_body" \
@@ -146,7 +187,7 @@ jobs:
           if [[ $preview == true ]]; then
             gh api --method PATCH "$releases/$rid" -F draft=false -F prerelease=true -f make_latest=false --silent
           else
-            gh api --method PATCH "$releases/$rid" -F draft=false -F prerelease=false --silent
+            gh api --method PATCH "$releases/$rid" -F draft=false -F prerelease=false -f make_latest=true --silent
           fi
           gh api "$releases/$rid" | jq -er --arg tag "$tag" --argjson id "$rid" --argjson pre "$preview" \
             'select(.id == $id and .tag_name == $tag and .prerelease == $pre and .draft == false) | .html_url'

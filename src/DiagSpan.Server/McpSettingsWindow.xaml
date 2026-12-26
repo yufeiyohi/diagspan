@@ -93,6 +93,12 @@
                                          Foreground="{DynamicResource TextPrimaryBrush}"
                                          Margin="0,0,0,4"
                                          Click="OnListenModeRadioClick" />
+                            <RadioButton x:Name="ModeLanHttpRadio"
+                                         GroupName="McpListenModeGroup"
+                                         Content="{DynamicResource McpModeLanRemoteHttp}"
+                                         Foreground="{DynamicResource TextPrimaryBrush}"
+                                         Margin="12,0,0,4"
+                                         Click="OnListenModeRadioClick" />
                         </WrapPanel>
 
                         <TextBlock x:Name="LoopbackLocalhostHintTextBlock"
@@ -102,7 +108,7 @@
                                    TextWrapping="Wrap"
                                    Margin="0,0,0,8" />
 
-                        <!-- Cross-Machine LAN HTTPS Settings (hidden in loopback modes) -->
+                        <!-- Cross-Machine LAN Settings (hidden in loopback modes) -->
                         <Border x:Name="LanRemoteSettingsPanel"
                                 Visibility="Collapsed"
                                 Background="{DynamicResource SubtleSurfaceBrush}"
@@ -112,7 +118,8 @@
                                 Padding="10"
                                 Margin="0,0,0,10">
                             <StackPanel>
-                                <TextBlock Text="{DynamicResource McpLanRemoteWarning}"
+                                <TextBlock x:Name="LanHttpWarning" Text="{DynamicResource McpLanHttpWarning}" Foreground="{DynamicResource StatusErrorBrush}" TextWrapping="Wrap" Margin="0,0,0,8" />
+                                <TextBlock x:Name="LanHttpsWarning" Text="{DynamicResource McpLanRemoteWarning}"
                                            Foreground="{DynamicResource StatusOfflineBrush}"
                                            FontSize="11.5"
                                            TextWrapping="Wrap"
@@ -152,28 +159,30 @@
                                          Margin="0,0,0,8"
                                          TextChanged="OnLanSettingsInputChanged" />
 
-                                <TextBlock Text="{DynamicResource LabelMcpHttpsCert}"
-                                           Foreground="{DynamicResource TextSecondaryBrush}"
-                                           FontSize="11.5"
-                                           Margin="0,0,0,4" />
-                                <DockPanel Margin="0,0,0,4">
-                                    <Button x:Name="RefreshCertButton"
-                                            DockPanel.Dock="Right"
-                                            Content="{DynamicResource ActionRefreshOptions}"
-                                            Padding="10,3"
-                                            Margin="8,0,0,0"
-                                            Click="OnRefreshCertOptionsClick" />
-                                    <ComboBox x:Name="HttpsCertComboBox"
-                                              DisplayMemberPath="DisplayLabel"
-                                              SelectedValuePath="Thumbprint"
-                                              SelectionChanged="OnHttpsCertSelectionChanged" />
-                                </DockPanel>
-                                <TextBlock x:Name="NoMatchingCertHintTextBlock"
-                                           Text="{DynamicResource McpNoMatchingCertFound}"
-                                           Foreground="{DynamicResource StatusErrorBrush}"
-                                           FontSize="11.5"
-                                           TextWrapping="Wrap"
-                                           Visibility="Collapsed" />
+                                <StackPanel x:Name="LanCertificatePanel">
+                                    <TextBlock Text="{DynamicResource LabelMcpHttpsCert}"
+                                               Foreground="{DynamicResource TextSecondaryBrush}"
+                                               FontSize="11.5"
+                                               Margin="0,0,0,4" />
+                                    <DockPanel Margin="0,0,0,4">
+                                        <Button x:Name="RefreshCertButton"
+                                                DockPanel.Dock="Right"
+                                                Content="{DynamicResource ActionRefreshOptions}"
+                                                Padding="10,3"
+                                                Margin="8,0,0,0"
+                                                Click="OnRefreshCertOptionsClick" />
+                                        <ComboBox x:Name="HttpsCertComboBox"
+                                                  DisplayMemberPath="DisplayLabel"
+                                                  SelectedValuePath="Thumbprint"
+                                                  SelectionChanged="OnHttpsCertSelectionChanged" />
+                                    </DockPanel>
+                                    <TextBlock x:Name="NoMatchingCertHintTextBlock"
+                                               Text="{DynamicResource McpNoMatchingCertFound}"
+                                               Foreground="{DynamicResource StatusErrorBrush}"
+                                               FontSize="11.5"
+                                               TextWrapping="Wrap"
+                                               Visibility="Collapsed" />
+                                </StackPanel>
                             </StackPanel>
                         </Border>
 
@@ -336,6 +345,11 @@
                                                                            FontFamily="Consolas"
                                                                            FontSize="11.5"
                                                                            Foreground="{DynamicResource TextSecondaryBrush}" />
+                                                                <TextBlock Text="{Binding AuthorizedScopesSummary}"
+                                                                           FontSize="11"
+                                                                           Foreground="{DynamicResource AccentBrush}"
+                                                                           TextWrapping="Wrap"
+                                                                           Margin="0,2,0,0" />
                                                             </StackPanel>
                                                         </CheckBox>
                                                     </DockPanel>
@@ -354,6 +368,131 @@
                                            Margin="14"
                                            Visibility="Collapsed" />
                             </Grid>
+                        </Border>
+                    </StackPanel>
+                </Border>
+
+                <!-- Section 2.5: Tiered MCP Permission Switches (Default Off, Cleared on Stop) -->
+                <Border Background="{DynamicResource CardBackgroundBrush}"
+                        BorderBrush="{DynamicResource BorderSubtleBrush}"
+                        BorderThickness="1"
+                        CornerRadius="6"
+                        Padding="12"
+                        Margin="0,0,0,10">
+                    <StackPanel>
+                        <TextBlock Text="{DynamicResource SectionMcpTieredPermissions}"
+                                   FontWeight="SemiBold"
+                                   Margin="0,0,0,4" />
+
+                        <TextBlock Text="{DynamicResource McpTieredPermissionsHint}"
+                                   Foreground="{DynamicResource TextSecondaryBrush}"
+                                   TextWrapping="Wrap"
+                                   FontSize="11.5"
+                                   Margin="0,0,0,8" />
+
+                        <Border Background="{DynamicResource SubtleSurfaceBrush}"
+                                BorderBrush="{DynamicResource BorderSubtleBrush}"
+                                BorderThickness="1"
+                                CornerRadius="4"
+                                Padding="10,8">
+                            <StackPanel>
+                                <TextBlock Text="{DynamicResource McpTierL1Header}"
+                                           FontSize="11.5"
+                                           FontWeight="SemiBold"
+                                           Foreground="{DynamicResource TextSecondaryBrush}"
+                                           Margin="0,0,0,4" />
+                                <CheckBox x:Name="ScopeIdentityCheckBox"
+                                          Foreground="{DynamicResource TextPrimaryBrush}"
+                                          Margin="0,0,0,8"
+                                          Click="OnPermissionCheckBoxClick">
+                                    <TextBlock Text="{DynamicResource McpScopeIdentityCheck}"
+                                               TextWrapping="Wrap"
+                                               FontSize="12" />
+                                </CheckBox>
+
+                                <TextBlock Text="{DynamicResource McpTierL2Header}"
+                                           FontSize="11.5"
+                                           FontWeight="SemiBold"
+                                           Foreground="{DynamicResource TextSecondaryBrush}"
+                                           Margin="0,0,0,4" />
+                                <CheckBox x:Name="ScopeEventsCheckBox"
+                                          Foreground="{DynamicResource TextPrimaryBrush}"
+                                          Margin="0,0,0,4"
+                                          Click="OnPermissionCheckBoxClick">
+                                    <TextBlock Text="{DynamicResource McpScopeEventsCheck}"
+                                               TextWrapping="Wrap"
+                                               FontSize="12" />
+                                </CheckBox>
+                                <CheckBox x:Name="ScopeSecurityEventsCheckBox"
+                                          Foreground="{DynamicResource TextPrimaryBrush}"
+                                          Margin="0,0,0,4"
+                                          Click="OnPermissionCheckBoxClick">
+                                    <TextBlock Text="{DynamicResource OptionScopeSecurityEvents}"
+                                               TextWrapping="Wrap"
+                                               FontSize="12" />
+                                </CheckBox>
+                                <CheckBox x:Name="ScopeNetworkCheckBox"
+                                          Foreground="{DynamicResource TextPrimaryBrush}"
+                                          Margin="0,0,0,4"
+                                          Click="OnPermissionCheckBoxClick">
+                                    <TextBlock Text="{DynamicResource McpScopeNetworkCheck}"
+                                               TextWrapping="Wrap"
+                                               FontSize="12" />
+                                </CheckBox>
+                                <CheckBox x:Name="ScopeSystemInfoCheckBox"
+                                          Foreground="{DynamicResource TextPrimaryBrush}"
+                                          Margin="0,0,0,4"
+                                          Click="OnPermissionCheckBoxClick">
+                                    <TextBlock Text="{DynamicResource McpScopeSystemInfoCheck}"
+                                               TextWrapping="Wrap"
+                                               FontSize="12" />
+                                </CheckBox>
+                                <CheckBox x:Name="ScopeProcessArgumentsCheckBox"
+                                          Foreground="{DynamicResource TextPrimaryBrush}"
+                                          Margin="0,0,0,4"
+                                          Click="OnPermissionCheckBoxClick">
+                                    <TextBlock Text="{DynamicResource OptionScopeProcessArguments}"
+                                               TextWrapping="Wrap"
+                                               FontSize="12" />
+                                </CheckBox>
+                                <CheckBox x:Name="ScopeRefreshCheckBox"
+                                          Foreground="{DynamicResource TextPrimaryBrush}"
+                                          Margin="0,0,0,4"
+                                          Click="OnPermissionCheckBoxClick">
+                                    <TextBlock Text="{DynamicResource McpScopeRefreshCheck}"
+                                               TextWrapping="Wrap"
+                                               FontSize="12" />
+                                </CheckBox>
+                                <CheckBox x:Name="AllowAuditCheckBox"
+                                          Foreground="{DynamicResource TextPrimaryBrush}"
+                                          Margin="0,0,0,8"
+                                          Click="OnPermissionCheckBoxClick">
+                                    <TextBlock Text="{DynamicResource McpAllowAuditCheck}"
+                                               TextWrapping="Wrap"
+                                               FontSize="12" />
+                                </CheckBox>
+
+                                <TextBlock Text="{DynamicResource McpTierL3Header}"
+                                           FontSize="11.5"
+                                           FontWeight="SemiBold"
+                                           Foreground="{DynamicResource StatusOfflineBrush}"
+                                           Margin="0,0,0,4" />
+                                <CheckBox x:Name="ScopeConnectivityCheckBox"
+                                          Foreground="{DynamicResource TextPrimaryBrush}"
+                                          Margin="0,0,0,4"
+                                          Click="OnPermissionCheckBoxClick">
+                                    <TextBlock Text="{DynamicResource McpScopeConnectivityCheck}"
+                                               TextWrapping="Wrap"
+                                               FontSize="12" />
+                                </CheckBox>
+                                <CheckBox x:Name="AllowAuditDetailCheckBox"
+                                          Foreground="{DynamicResource TextPrimaryBrush}"
+                                          Click="OnPermissionCheckBoxClick">
+                                    <TextBlock Text="{DynamicResource McpAllowAuditDetailCheck}"
+                                               TextWrapping="Wrap"
+                                               FontSize="12" />
+                                </CheckBox>
+                            </StackPanel>
                         </Border>
                     </StackPanel>
                 </Border>

@@ -683,6 +683,7 @@ public sealed class SessionManager
                 record.OfflineSinceUtc = null;
                 record.LastSeenAtUtc = now;
                 record.ConnectionGeneration++;
+                ClearSensitiveDetailsLocked(record);
                 if (!string.IsNullOrWhiteSpace(remoteAddress))
                 {
                     record.RemoteAddress = remoteAddress.Trim();
@@ -759,7 +760,7 @@ public sealed class SessionManager
                     record.ComputerName = realComputerName;
                 }
 
-                _lastOverviewByKey[record.ClientKeyId] = normalizedOverview;
+                _lastOverviewByKey[record.ClientKeyId] = normalizedOverview with { Details = null };
                 _lastReceivedByKey[record.ClientKeyId] = now;
 
                 TrustedDeviceStore.UpdateDeviceMetadata(
@@ -828,6 +829,7 @@ public sealed class SessionManager
             {
                 record.State = SessionState.TemporarilyOffline;
                 record.OfflineSinceUtc = now;
+                ClearSensitiveDetailsLocked(record);
                 markedOffline = true;
             }
         }
@@ -857,6 +859,7 @@ public sealed class SessionManager
                 record.State = SessionState.Ended;
                 record.EndReason = reason;
                 record.ResumeTokenHash = null;
+                ClearSensitiveDetailsLocked(record);
                 ended = true;
             }
         }
@@ -889,13 +892,16 @@ public sealed class SessionManager
 
             foreach (var record in _sessions.Values)
             {
-                if (string.Equals(record.ClientKeyId, keyId, StringComparison.Ordinal)
-                    && record.State != SessionState.Ended)
+                if (string.Equals(record.ClientKeyId, keyId, StringComparison.Ordinal))
                 {
-                    record.State = SessionState.Ended;
-                    record.EndReason = SessionEndReason.ServerRevoked;
-                    record.ResumeTokenHash = null;
-                    endedSessionIds.Add(record.SessionId);
+                    ClearSensitiveDetailsLocked(record);
+                    if (record.State != SessionState.Ended)
+                    {
+                        record.State = SessionState.Ended;
+                        record.EndReason = SessionEndReason.ServerRevoked;
+                        record.ResumeTokenHash = null;
+                        endedSessionIds.Add(record.SessionId);
+                    }
                 }
             }
 
@@ -987,6 +993,7 @@ public sealed class SessionManager
 
             foreach (var record in _sessions.Values)
             {
+                ClearSensitiveDetailsLocked(record);
                 if (record.State != SessionState.Ended)
                 {
                     record.State = SessionState.Ended;
@@ -1189,7 +1196,16 @@ public sealed class SessionManager
                 session.State = SessionState.Ended;
                 session.EndReason = reason;
                 session.ResumeTokenHash = null;
+                ClearSensitiveDetailsLocked(session);
             }
+        }
+    }
+
+    private static void ClearSensitiveDetailsLocked(SessionRecord record)
+    {
+        if (record.LatestOverview?.Details is not null)
+        {
+            record.LatestOverview = record.LatestOverview with { Details = null };
         }
     }
 
@@ -1239,6 +1255,7 @@ public sealed class SessionManager
                 record.State = SessionState.Ended;
                 record.EndReason = SessionEndReason.SessionExpired;
                 record.ResumeTokenHash = null;
+                ClearSensitiveDetailsLocked(record);
                 expiredSessionIds.Add(record.SessionId);
                 continue;
             }
@@ -1250,6 +1267,7 @@ public sealed class SessionManager
                 record.State = SessionState.Ended;
                 record.EndReason = SessionEndReason.GracePeriodExpired;
                 record.ResumeTokenHash = null;
+                ClearSensitiveDetailsLocked(record);
                 expiredSessionIds.Add(record.SessionId);
             }
         }

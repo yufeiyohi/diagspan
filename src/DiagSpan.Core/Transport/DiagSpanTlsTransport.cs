@@ -1,9 +1,12 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Text.RegularExpressions;
 using DiagSpan.Core.Audit;
 using DiagSpan.Core.Overview;
 using DiagSpan.Core.Protocol;
@@ -24,6 +27,8 @@ public sealed record DiagSpanServerOptions
     public TimeSpan IoTimeout { get; init; } = TimeSpan.FromSeconds(15);
     public ApprovalOptions ApprovalOptions { get; init; } = new();
     public SessionOptions SessionOptions { get; init; } = new();
+    public RequestJournal? Journal { get; init; }
+    public TimeSpan DetailsAssemblyTimeout { get; init; } = TimeSpan.FromSeconds(15);
 }
 
 public sealed record DiagSpanClientOptions
@@ -38,6 +43,8 @@ public sealed record DiagSpanClientOptions
     public TimeSpan FirstTimeConfirmationTimeout { get; init; } = TimeSpan.FromMinutes(3);
     public TimeSpan ApprovalWaitTimeout { get; init; } = TimeSpan.FromSeconds(65);
     public TimeSpan IoTimeout { get; init; } = TimeSpan.FromSeconds(15);
+    public RequestJournal? Journal { get; init; }
+    public TimeSpan ProbeTimeout { get; init; } = TimeSpan.FromSeconds(10);
 }
 
 public sealed class DiagSpanTlsServer : IAsyncDisposable
@@ -293,23 +300,585 @@ public sealed class DiagSpanTlsServer : IAsyncDisposable
             return false;
         }
 
-        var waiter = conn.RegisterRefreshWaiter(sequence);
+        var requestId = RequestJournal.NewId();
+        var started = Stopwatch.StartNew();
+        var waiter = conn.RegisterRefreshWaiter(sequence, requestId, "manual_refresh");
+        var grantedScopes = SessionManager.GetSession(sessionId)?.LatestOverview?.Details?.Scopes ?? DiagnosticScopes.None;
+        var fields = TransportAuditHelper.GetFieldsForScopes(grantedScopes);
+        var refreshParams = new Dictionary<string, string>(StringComparer.Ordinal) { ["mode"] = "manual" };
+
         try
         {
             var envelope = BoundedMessageFramer.CreateEnvelope(
                 ProtocolMessageType.RefreshOverviewRequest,
-                new RefreshOverviewRequestPayload(sequence));
+                new RefreshOverviewRequestPayload(sequence, requestId));
 
             await conn.WriteEnvelopeAsync(envelope, Options.IoTimeout, cancellationToken).ConfigureAwait(false);
 
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeoutCts.CancelAfter(Options.SessionOptions.RequestTimeout);
-            return await waiter.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+            var accepted = await waiter.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+            started.Stop();
+
+            TransportAuditHelper.TryRecord(
+                Options.Journal,
+                new RequestTrace
+                {
+                    RequestId = requestId,
+                    TimestampUtc = _timeProvider.GetUtcNow(),
+                    Direction = "host_to_client",
+                    SessionId = conn.AuditSessionId,
+                    DeviceId = conn.AuditDeviceId,
+                    PeerIpv4 = conn.RemotePeerIpv4,
+                    Method = "refresh.overview",
+                    Fields = fields,
+                    Parameters = refreshParams,
+                    DurationMs = started.ElapsedMilliseconds,
+                    Result = accepted ? "Success" : "Failed",
+                    ErrorCode = accepted ? null : "REFRESH_FAILED",
+                    Initiator = "manual_refresh",
+                    AuthIdentity = "server_operator",
+                });
+
+            return accepted;
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            conn.CancelRefreshWaiter(sequence);
+            started.Stop();
+            TransportAuditHelper.TryRecord(
+                Options.Journal,
+                new RequestTrace
+                {
+                    RequestId = requestId,
+                    TimestampUtc = _timeProvider.GetUtcNow(),
+                    Direction = "host_to_client",
+                    SessionId = conn.AuditSessionId,
+                    DeviceId = conn.AuditDeviceId,
+                    PeerIpv4 = conn.RemotePeerIpv4,
+                    Method = "refresh.overview",
+                    Fields = fields,
+                    Parameters = refreshParams,
+                    DurationMs = started.ElapsedMilliseconds,
+                    Result = "Timeout",
+                    ErrorCode = "TIMEOUT",
+                    Initiator = "manual_refresh",
+                    AuthIdentity = "server_operator",
+                });
+            return false;
         }
         catch
         {
             conn.CancelRefreshWaiter(sequence);
+            started.Stop();
+            TransportAuditHelper.TryRecord(
+                Options.Journal,
+                new RequestTrace
+                {
+                    RequestId = requestId,
+                    TimestampUtc = _timeProvider.GetUtcNow(),
+                    Direction = "host_to_client",
+                    SessionId = conn.AuditSessionId,
+                    DeviceId = conn.AuditDeviceId,
+                    PeerIpv4 = conn.RemotePeerIpv4,
+                    Method = "refresh.overview",
+                    Fields = fields,
+                    Parameters = refreshParams,
+                    DurationMs = started.ElapsedMilliseconds,
+                    Result = "Failed",
+                    ErrorCode = "REFRESH_FAILED",
+                    Initiator = "manual_refresh",
+                    AuthIdentity = "server_operator",
+                });
             return false;
+        }
+    }
+
+    public async Task<bool> RefreshForMcpAsync(
+        string sessionId,
+        long generation,
+        string requestId,
+        CancellationToken ct = default)
+    {
+        var reqId = TransportAuditHelper.NormalizeRequestId(requestId);
+        var started = Stopwatch.StartNew();
+
+        if (string.IsNullOrWhiteSpace(sessionId) || generation < 0)
+        {
+            TransportAuditHelper.TryRecord(
+                Options.Journal,
+                new RequestTrace
+                {
+                    RequestId = reqId,
+                    TimestampUtc = _timeProvider.GetUtcNow(),
+                    Direction = "host_to_client",
+                    Method = "refresh_snapshot",
+                    Fields = ["overview"],
+                    Result = "Denied",
+                    ErrorCode = "DEVICE_NOT_FOUND",
+                    Initiator = "mcp",
+                    AuthIdentity = "mcp_host",
+                });
+            return false;
+        }
+
+        var snapshot = SessionManager.GetSession(sessionId);
+        if (snapshot is null
+            || snapshot.State != SessionState.Connected
+            || !_connections.TryGetValue(sessionId, out var conn)
+            || !conn.IsReadyForRefresh)
+        {
+            TransportAuditHelper.TryRecord(
+                Options.Journal,
+                new RequestTrace
+                {
+                    RequestId = reqId,
+                    TimestampUtc = _timeProvider.GetUtcNow(),
+                    Direction = "host_to_client",
+                    Method = "refresh_snapshot",
+                    Fields = ["overview"],
+                    Result = "Denied",
+                    ErrorCode = "DEVICE_NOT_FOUND",
+                    Initiator = "mcp",
+                    AuthIdentity = "mcp_host",
+                });
+            return false;
+        }
+
+        // Verify authorization generation BEFORE sending so a grant can never bind to a reconnected session.
+        if (snapshot.ConnectionGeneration != generation || conn.ConnectionGeneration != generation)
+        {
+            TransportAuditHelper.TryRecord(
+                Options.Journal,
+                new RequestTrace
+                {
+                    RequestId = reqId,
+                    TimestampUtc = _timeProvider.GetUtcNow(),
+                    Direction = "host_to_client",
+                    SessionId = conn.AuditSessionId,
+                    DeviceId = conn.AuditDeviceId,
+                    PeerIpv4 = conn.RemotePeerIpv4,
+                    Method = "refresh_snapshot",
+                    Fields = ["overview"],
+                    Result = "Denied",
+                    ErrorCode = "SNAPSHOT_EXPIRED",
+                    Initiator = "mcp",
+                    AuthIdentity = "mcp_host",
+                });
+            return false;
+        }
+
+        var grantedScopes = snapshot.LatestOverview?.Details?.Scopes ?? DiagnosticScopes.None;
+        if (!grantedScopes.HasFlag(DiagnosticScopes.Refresh))
+        {
+            TransportAuditHelper.TryRecord(
+                Options.Journal,
+                new RequestTrace
+                {
+                    RequestId = reqId,
+                    TimestampUtc = _timeProvider.GetUtcNow(),
+                    Direction = "host_to_client",
+                    SessionId = conn.AuditSessionId,
+                    DeviceId = conn.AuditDeviceId,
+                    PeerIpv4 = conn.RemotePeerIpv4,
+                    Method = "refresh_snapshot",
+                    Fields = ["overview"],
+                    Result = "Denied",
+                    ErrorCode = "REFRESH_NOT_AUTHORIZED",
+                    Initiator = "mcp",
+                    AuthIdentity = "mcp_host",
+                });
+            return false;
+        }
+
+        var sequence = SessionManager.BeginRefresh(sessionId);
+        if (sequence <= 0)
+        {
+            return false;
+        }
+
+        // Re-verify generation and active connection identity immediately before sending to close TOCTOU window.
+        var verifiedSnapshot = SessionManager.GetSession(sessionId);
+        if (verifiedSnapshot is null
+            || verifiedSnapshot.State != SessionState.Connected
+            || verifiedSnapshot.ConnectionGeneration != generation
+            || !_connections.TryGetValue(sessionId, out var currentConn)
+            || !ReferenceEquals(currentConn, conn)
+            || currentConn.ConnectionGeneration != generation
+            || !currentConn.IsReadyForRefresh)
+        {
+            TransportAuditHelper.TryRecord(
+                Options.Journal,
+                new RequestTrace
+                {
+                    RequestId = reqId,
+                    TimestampUtc = _timeProvider.GetUtcNow(),
+                    Direction = "host_to_client",
+                    SessionId = conn.AuditSessionId,
+                    DeviceId = conn.AuditDeviceId,
+                    PeerIpv4 = conn.RemotePeerIpv4,
+                    Method = "refresh_snapshot",
+                    Fields = ["overview"],
+                    Result = "Denied",
+                    ErrorCode = "SNAPSHOT_EXPIRED",
+                    Initiator = "mcp",
+                    AuthIdentity = "mcp_host",
+                });
+            return false;
+        }
+
+        var fields = TransportAuditHelper.GetFieldsForScopes(grantedScopes);
+        var mcpRefreshParams = new Dictionary<string, string>(StringComparer.Ordinal) { ["mode"] = "mcp" };
+        var waiter = conn.RegisterRefreshWaiter(sequence, reqId, "mcp");
+
+        try
+        {
+            var envelope = BoundedMessageFramer.CreateEnvelope(
+                ProtocolMessageType.McpRefreshRequest,
+                new McpRefreshRequestPayload(sequence, reqId));
+
+            await conn.WriteEnvelopeAsync(envelope, Options.IoTimeout, ct).ConfigureAwait(false);
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(Options.SessionOptions.RequestTimeout);
+            var accepted = await waiter.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+            started.Stop();
+
+            TransportAuditHelper.TryRecord(
+                Options.Journal,
+                new RequestTrace
+                {
+                    RequestId = reqId,
+                    TimestampUtc = _timeProvider.GetUtcNow(),
+                    Direction = "host_to_client",
+                    SessionId = conn.AuditSessionId,
+                    DeviceId = conn.AuditDeviceId,
+                    PeerIpv4 = conn.RemotePeerIpv4,
+                    Method = "refresh_snapshot",
+                    Fields = fields,
+                    Parameters = mcpRefreshParams,
+                    DurationMs = started.ElapsedMilliseconds,
+                    Result = accepted ? "Success" : "Denied",
+                    ErrorCode = accepted ? null : "REFRESH_NOT_AUTHORIZED",
+                    Initiator = "mcp",
+                    AuthIdentity = "mcp_host",
+                });
+
+            return accepted;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            conn.CancelRefreshWaiter(sequence);
+            started.Stop();
+            TransportAuditHelper.TryRecord(
+                Options.Journal,
+                new RequestTrace
+                {
+                    RequestId = reqId,
+                    TimestampUtc = _timeProvider.GetUtcNow(),
+                    Direction = "host_to_client",
+                    SessionId = conn.AuditSessionId,
+                    DeviceId = conn.AuditDeviceId,
+                    PeerIpv4 = conn.RemotePeerIpv4,
+                    Method = "refresh_snapshot",
+                    Fields = fields,
+                    Parameters = mcpRefreshParams,
+                    DurationMs = started.ElapsedMilliseconds,
+                    Result = "Timeout",
+                    ErrorCode = "TIMEOUT",
+                    Initiator = "mcp",
+                    AuthIdentity = "mcp_host",
+                });
+            return false;
+        }
+        catch
+        {
+            conn.CancelRefreshWaiter(sequence);
+            started.Stop();
+            TransportAuditHelper.TryRecord(
+                Options.Journal,
+                new RequestTrace
+                {
+                    RequestId = reqId,
+                    TimestampUtc = _timeProvider.GetUtcNow(),
+                    Direction = "host_to_client",
+                    SessionId = conn.AuditSessionId,
+                    DeviceId = conn.AuditDeviceId,
+                    PeerIpv4 = conn.RemotePeerIpv4,
+                    Method = "refresh_snapshot",
+                    Fields = fields,
+                    Parameters = mcpRefreshParams,
+                    DurationMs = started.ElapsedMilliseconds,
+                    Result = "Failed",
+                    ErrorCode = "REFRESH_FAILED",
+                    Initiator = "mcp",
+                    AuthIdentity = "mcp_host",
+                });
+            return false;
+        }
+    }
+
+    public async Task<ProbeResult[]?> CheckForMcpAsync(
+        string sessionId,
+        long generation,
+        string requestId,
+        string[] targets,
+        string[] methods,
+        CancellationToken ct = default)
+    {
+        var reqId = TransportAuditHelper.NormalizeRequestId(requestId);
+        var started = Stopwatch.StartNew();
+
+        if (string.IsNullOrWhiteSpace(sessionId) || generation < 0)
+        {
+            TransportAuditHelper.TryRecord(
+                Options.Journal,
+                new RequestTrace
+                {
+                    RequestId = reqId,
+                    TimestampUtc = _timeProvider.GetUtcNow(),
+                    Direction = "host_to_client",
+                    Method = "run_connectivity_test",
+                    Fields = ["connectivityResults"],
+                    Result = "Denied",
+                    ErrorCode = "DEVICE_NOT_FOUND",
+                    Initiator = "mcp",
+                    AuthIdentity = "mcp_host",
+                });
+            return null;
+        }
+
+        var snapshot = SessionManager.GetSession(sessionId);
+        if (snapshot is null
+            || snapshot.State != SessionState.Connected
+            || !_connections.TryGetValue(sessionId, out var conn)
+            || !conn.IsReadyForRefresh)
+        {
+            TransportAuditHelper.TryRecord(
+                Options.Journal,
+                new RequestTrace
+                {
+                    RequestId = reqId,
+                    TimestampUtc = _timeProvider.GetUtcNow(),
+                    Direction = "host_to_client",
+                    Method = "run_connectivity_test",
+                    Fields = ["connectivityResults"],
+                    Result = "Denied",
+                    ErrorCode = "DEVICE_NOT_FOUND",
+                    Initiator = "mcp",
+                    AuthIdentity = "mcp_host",
+                });
+            return null;
+        }
+
+        // Verify authorization generation BEFORE sending so a grant can never bind to a reconnected session.
+        if (snapshot.ConnectionGeneration != generation || conn.ConnectionGeneration != generation)
+        {
+            TransportAuditHelper.TryRecord(
+                Options.Journal,
+                new RequestTrace
+                {
+                    RequestId = reqId,
+                    TimestampUtc = _timeProvider.GetUtcNow(),
+                    Direction = "host_to_client",
+                    SessionId = conn.AuditSessionId,
+                    DeviceId = conn.AuditDeviceId,
+                    PeerIpv4 = conn.RemotePeerIpv4,
+                    Method = "run_connectivity_test",
+                    Fields = ["connectivityResults"],
+                    Result = "Denied",
+                    ErrorCode = "PROBE_NOT_AUTHORIZED",
+                    Initiator = "mcp",
+                    AuthIdentity = "mcp_host",
+                });
+            return null;
+        }
+
+        var details = snapshot.LatestOverview?.Details;
+        string validationError = string.Empty;
+        if (details is null
+            || !details.Scopes.HasFlag(DiagnosticScopes.Connectivity)
+            || !DetailsChunkCodec.TryValidateProbeRequest(
+                targets,
+                methods,
+                details.ProbeAliases,
+                out var validTargets,
+                out var validMethods,
+                out validationError))
+        {
+            TransportAuditHelper.TryRecord(
+                Options.Journal,
+                new RequestTrace
+                {
+                    RequestId = reqId,
+                    TimestampUtc = _timeProvider.GetUtcNow(),
+                    Direction = "host_to_client",
+                    SessionId = conn.AuditSessionId,
+                    DeviceId = conn.AuditDeviceId,
+                    PeerIpv4 = conn.RemotePeerIpv4,
+                    Method = "run_connectivity_test",
+                    Fields = ["connectivityResults"],
+                    Parameters = new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["targetCount"] = (targets?.Length ?? 0).ToString(),
+                        ["methodCount"] = (methods?.Length ?? 0).ToString(),
+                    },
+                    Result = "Denied",
+                    ErrorCode = string.IsNullOrEmpty(validationError) ? "PROBE_NOT_AUTHORIZED" : validationError,
+                    Initiator = "mcp",
+                    AuthIdentity = "mcp_host",
+                });
+            return null;
+        }
+
+        // Re-verify generation and active connection identity immediately before sending.
+        var verifiedSnapshot = SessionManager.GetSession(sessionId);
+        if (verifiedSnapshot is null
+            || verifiedSnapshot.State != SessionState.Connected
+            || verifiedSnapshot.ConnectionGeneration != generation
+            || !_connections.TryGetValue(sessionId, out var currentConn)
+            || !ReferenceEquals(currentConn, conn)
+            || currentConn.ConnectionGeneration != generation
+            || !currentConn.IsReadyForRefresh)
+        {
+            TransportAuditHelper.TryRecord(
+                Options.Journal,
+                new RequestTrace
+                {
+                    RequestId = reqId,
+                    TimestampUtc = _timeProvider.GetUtcNow(),
+                    Direction = "host_to_client",
+                    SessionId = conn.AuditSessionId,
+                    DeviceId = conn.AuditDeviceId,
+                    PeerIpv4 = conn.RemotePeerIpv4,
+                    Method = "run_connectivity_test",
+                    Fields = ["connectivityResults"],
+                    Result = "Denied",
+                    ErrorCode = "PROBE_NOT_AUTHORIZED",
+                    Initiator = "mcp",
+                    AuthIdentity = "mcp_host",
+                });
+            return null;
+        }
+
+        var safeParams = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["targets"] = string.Join(",", validTargets),
+            ["methods"] = string.Join(",", validMethods),
+        };
+
+        var waiter = conn.RegisterProbeWaiter(reqId);
+
+        try
+        {
+            var envelope = BoundedMessageFramer.CreateEnvelope(
+                ProtocolMessageType.EndpointCheckRequest,
+                new EndpointCheckRequestPayload(reqId, validTargets, validMethods));
+
+            await conn.WriteEnvelopeAsync(envelope, Options.IoTimeout, ct).ConfigureAwait(false);
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(Options.SessionOptions.RequestTimeout);
+            var response = await waiter.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+            started.Stop();
+
+            if (response is null || !response.Accepted || response.Results is null)
+            {
+                var err = TransportAuditHelper.SanitizeErrorCode(response?.ErrorCode) ?? "PROBE_NOT_AUTHORIZED";
+                TransportAuditHelper.TryRecord(
+                    Options.Journal,
+                    new RequestTrace
+                    {
+                        RequestId = reqId,
+                        TimestampUtc = _timeProvider.GetUtcNow(),
+                        Direction = "host_to_client",
+                        SessionId = conn.AuditSessionId,
+                        DeviceId = conn.AuditDeviceId,
+                        PeerIpv4 = conn.RemotePeerIpv4,
+                        Method = "run_connectivity_test",
+                        Fields = ["connectivityResults"],
+                        Parameters = safeParams,
+                        DurationMs = started.ElapsedMilliseconds,
+                        Result = string.Equals(err, "TIMEOUT", StringComparison.Ordinal) ? "Timeout" : "Denied",
+                        ErrorCode = err,
+                        Initiator = "mcp",
+                        AuthIdentity = "mcp_host",
+                    });
+                return null;
+            }
+
+            var sanitizedResults = SanitizeProbeResults(response.Results, validTargets, validMethods);
+            TransportAuditHelper.TryRecord(
+                Options.Journal,
+                new RequestTrace
+                {
+                    RequestId = reqId,
+                    TimestampUtc = _timeProvider.GetUtcNow(),
+                    Direction = "host_to_client",
+                    SessionId = conn.AuditSessionId,
+                    DeviceId = conn.AuditDeviceId,
+                    PeerIpv4 = conn.RemotePeerIpv4,
+                    Method = "run_connectivity_test",
+                    Fields = ["connectivityResults"],
+                    Parameters = safeParams,
+                    ReturnedFieldCount = sanitizedResults.Length,
+                    DurationMs = started.ElapsedMilliseconds,
+                    Result = "Success",
+                    Initiator = "mcp",
+                    AuthIdentity = "mcp_host",
+                });
+
+            return sanitizedResults;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            conn.CancelProbeWaiter(reqId);
+            started.Stop();
+            TransportAuditHelper.TryRecord(
+                Options.Journal,
+                new RequestTrace
+                {
+                    RequestId = reqId,
+                    TimestampUtc = _timeProvider.GetUtcNow(),
+                    Direction = "host_to_client",
+                    SessionId = conn.AuditSessionId,
+                    DeviceId = conn.AuditDeviceId,
+                    PeerIpv4 = conn.RemotePeerIpv4,
+                    Method = "run_connectivity_test",
+                    Fields = ["connectivityResults"],
+                    Parameters = safeParams,
+                    DurationMs = started.ElapsedMilliseconds,
+                    Result = "Timeout",
+                    ErrorCode = "TIMEOUT",
+                    Initiator = "mcp",
+                    AuthIdentity = "mcp_host",
+                });
+            return null;
+        }
+        catch
+        {
+            conn.CancelProbeWaiter(reqId);
+            started.Stop();
+            TransportAuditHelper.TryRecord(
+                Options.Journal,
+                new RequestTrace
+                {
+                    RequestId = reqId,
+                    TimestampUtc = _timeProvider.GetUtcNow(),
+                    Direction = "host_to_client",
+                    SessionId = conn.AuditSessionId,
+                    DeviceId = conn.AuditDeviceId,
+                    PeerIpv4 = conn.RemotePeerIpv4,
+                    Method = "run_connectivity_test",
+                    Fields = ["connectivityResults"],
+                    Parameters = safeParams,
+                    DurationMs = started.ElapsedMilliseconds,
+                    Result = "Failed",
+                    ErrorCode = "PROBE_FAILED",
+                    Initiator = "mcp",
+                    AuthIdentity = "mcp_host",
+                });
+            return null;
         }
     }
 
@@ -660,7 +1229,16 @@ public sealed class DiagSpanTlsServer : IAsyncDisposable
                         }
 
                         authenticatedSessionId = committed.SessionId;
-                        activeConn = new ActiveSessionConnection(authenticatedSessionId, authenticatedClientKeyId, tcpClient, sslStream);
+                        var initialGen = SessionManager.GetSession(authenticatedSessionId)?.ConnectionGeneration ?? 0;
+                        activeConn = new ActiveSessionConnection(
+                            authenticatedSessionId,
+                            authenticatedClientKeyId,
+                            initialGen,
+                            remoteAddress,
+                            tcpClient,
+                            sslStream,
+                            _timeProvider,
+                            Options.DetailsAssemblyTimeout);
                         if (!await RegisterVerifyAndSendConnectReadyAsync(
                             activeConn,
                             authenticatedSessionId,
@@ -671,6 +1249,17 @@ public sealed class DiagSpanTlsServer : IAsyncDisposable
                             NotifySessionsChanged();
                             return;
                         }
+
+                        TransportAuditHelper.RecordLifecycle(
+                            Options.Journal,
+                            _timeProvider.GetUtcNow(),
+                            "client_to_host",
+                            activeConn.AuditSessionId,
+                            activeConn.AuditDeviceId,
+                            activeConn.RemotePeerIpv4,
+                            "session.connect",
+                            "Success",
+                            "mtls_client");
                     }
                     else
                     {
@@ -689,6 +1278,16 @@ public sealed class DiagSpanTlsServer : IAsyncDisposable
 
                         authenticatedSessionId = approvalOutcome.SessionId;
                         activeConn = approvalOutcome.Connection;
+                        TransportAuditHelper.RecordLifecycle(
+                            Options.Journal,
+                            _timeProvider.GetUtcNow(),
+                            "client_to_host",
+                            activeConn.AuditSessionId,
+                            activeConn.AuditDeviceId,
+                            activeConn.RemotePeerIpv4,
+                            "session.connect",
+                            "Success",
+                            "mtls_client");
                     }
                 }
                 else if (firstEnvelope.Type == ProtocolMessageType.ResumeRequest)
@@ -712,7 +1311,16 @@ public sealed class DiagSpanTlsServer : IAsyncDisposable
                     }
 
                     authenticatedSessionId = auth.SessionId;
-                    activeConn = new ActiveSessionConnection(authenticatedSessionId, authenticatedClientKeyId, tcpClient, sslStream);
+                    var resumedGen = SessionManager.GetSession(authenticatedSessionId)?.ConnectionGeneration ?? 0;
+                    activeConn = new ActiveSessionConnection(
+                        authenticatedSessionId,
+                        authenticatedClientKeyId,
+                        resumedGen,
+                        remoteAddress,
+                        tcpClient,
+                        sslStream,
+                        _timeProvider,
+                        Options.DetailsAssemblyTimeout);
                     if (!await RegisterAndSendResumeResponseAsync(
                         activeConn,
                         authenticatedSessionId,
@@ -731,6 +1339,17 @@ public sealed class DiagSpanTlsServer : IAsyncDisposable
                         explicitEnd = true;
                         return;
                     }
+
+                    TransportAuditHelper.RecordLifecycle(
+                        Options.Journal,
+                        _timeProvider.GetUtcNow(),
+                        "client_to_host",
+                        activeConn.AuditSessionId,
+                        activeConn.AuditDeviceId,
+                        activeConn.RemotePeerIpv4,
+                        "session.resume",
+                        "Success",
+                        "mtls_client");
                 }
                 else
                 {
@@ -770,13 +1389,105 @@ public sealed class DiagSpanTlsServer : IAsyncDisposable
                         break;
                     }
 
-                    if (envelope.Type == ProtocolMessageType.OverviewSnapshot)
+                    if (envelope.Type == ProtocolMessageType.DetailsChunk)
+                    {
+                        var chunk = BoundedMessageFramer.DeserializePayload<DetailsChunkPayload>(envelope);
+                        try
+                        {
+                            activeConn.DetailsAssembler.AcceptChunk(chunk);
+                        }
+                        catch (ProtocolException ex)
+                        {
+                            AuditLog.Record(authenticatedSessionId, AuditEventCategory.ProtocolError, succeeded: false, ex.ErrorCategory);
+                            SafeErrorOccurred?.Invoke(ex.ErrorCategory, ex.Message);
+                            await SendErrorBestEffortAsync(sslStream, ex.ErrorCategory, ex.Message).ConfigureAwait(false);
+
+                            TransportAuditHelper.TryRecord(
+                                Options.Journal,
+                                new RequestTrace
+                                {
+                                    RequestId = RequestJournal.NewId(),
+                                    TimestampUtc = _timeProvider.GetUtcNow(),
+                                    Direction = "client_to_host",
+                                    SessionId = activeConn.AuditSessionId,
+                                    DeviceId = activeConn.AuditDeviceId,
+                                    PeerIpv4 = activeConn.RemotePeerIpv4,
+                                    Method = "collect.details",
+                                    Fields = ["details"],
+                                    Result = ex.ErrorCategory == SafeErrorCategory.Timeout ? "Timeout" : "Failed",
+                                    ErrorCode = TransportAuditHelper.MapErrorCategory(ex.ErrorCategory),
+                                    Initiator = "client_report",
+                                    AuthIdentity = "mtls_client",
+                                });
+
+                            if (ex.ErrorCategory == SafeErrorCategory.Timeout)
+                            {
+                                activeConn.DetailsAssembler.DiscardPending();
+                                continue;
+                            }
+
+                            explicitEnd = true;
+                            SessionManager.EndSession(authenticatedSessionId, SessionEndReason.ProtocolViolation);
+                            break;
+                        }
+                    }
+                    else if (envelope.Type == ProtocolMessageType.OverviewSnapshot)
                     {
                         var payload = BoundedMessageFramer.DeserializePayload<OverviewSnapshotPayload>(envelope);
-                        var accepted = SessionManager.TryUpdateOverview(
-                            authenticatedSessionId,
-                            payload.RefreshSequence,
-                            payload.Overview);
+                        var meta = activeConn.TryTakeRefreshMetadata(payload.RefreshSequence);
+                        var resolvedRequestId = meta is not null
+                            ? meta.RequestId
+                            : RequestJournal.NewId();
+                        var initiator = meta?.Initiator ?? (payload.RefreshSequence == 0 ? "initial_report" : "client_report");
+                        var method = payload.RefreshSequence == 0
+                            ? "collect.initial"
+                            : string.Equals(initiator, "mcp", StringComparison.Ordinal)
+                                ? "refresh_snapshot"
+                                : "refresh.overview";
+
+                        DiagnosticDetails? sanitizedDetails = null;
+                        var detailsBytes = 0;
+                        bool accepted;
+                        string? errorCode = null;
+
+                        if (payload.HasDetails)
+                        {
+                            if (activeConn.DetailsAssembler.TryTakeCompleted(
+                                payload.RefreshSequence,
+                                out var rawDetails,
+                                out detailsBytes,
+                                out var failCategory)
+                                && rawDetails is not null)
+                            {
+                                sanitizedDetails = SanitizeReceivedDetails(rawDetails);
+                                var overviewWithDetails = payload.Overview with { Details = sanitizedDetails };
+                                accepted = SessionManager.TryUpdateOverview(
+                                    authenticatedSessionId,
+                                    payload.RefreshSequence,
+                                    overviewWithDetails);
+                            }
+                            else
+                            {
+                                accepted = false;
+                                errorCode = TransportAuditHelper.MapErrorCategory(failCategory);
+                                AuditLog.Record(authenticatedSessionId, AuditEventCategory.ProtocolError, succeeded: false, failCategory);
+                                await SendErrorBestEffortAsync(
+                                    sslStream,
+                                    failCategory,
+                                    failCategory == SafeErrorCategory.Timeout
+                                        ? "Details assembly timed out."
+                                        : "Missing or invalid details transfer.").ConfigureAwait(false);
+                            }
+                        }
+                        else
+                        {
+                            activeConn.DetailsAssembler.DiscardPending();
+                            var overviewWithoutDetails = payload.Overview with { Details = null };
+                            accepted = SessionManager.TryUpdateOverview(
+                                authenticatedSessionId,
+                                payload.RefreshSequence,
+                                overviewWithoutDetails);
+                        }
 
                         var ack = BoundedMessageFramer.CreateEnvelope(
                             ProtocolMessageType.OverviewAck,
@@ -784,13 +1495,118 @@ public sealed class DiagSpanTlsServer : IAsyncDisposable
                         await activeConn.WriteEnvelopeAsync(ack, Options.IoTimeout, activeConn.CancellationToken)
                             .ConfigureAwait(false);
 
+                        var reportFields = TransportAuditHelper.GetFieldsForOverview(payload.Overview, sanitizedDetails);
+                        TransportAuditHelper.TryRecord(
+                            Options.Journal,
+                            new RequestTrace
+                            {
+                                RequestId = resolvedRequestId,
+                                TimestampUtc = _timeProvider.GetUtcNow(),
+                                Direction = "client_to_host",
+                                SessionId = activeConn.AuditSessionId,
+                                DeviceId = activeConn.AuditDeviceId,
+                                PeerIpv4 = activeConn.RemotePeerIpv4,
+                                Method = method,
+                                Fields = reportFields,
+                                ReturnedFieldCount = reportFields.Length,
+                                InspectedCount = TransportAuditHelper.CountInspectedEvents(payload.Overview, sanitizedDetails),
+                                Truncated = TransportAuditHelper.IsTruncated(payload.Overview, sanitizedDetails),
+                                Bytes = detailsBytes > 0 ? detailsBytes : null,
+                                DurationMs = meta is not null
+                                    ? Math.Max(0, (long)(_timeProvider.GetUtcNow() - meta.StartedAtUtc).TotalMilliseconds)
+                                    : null,
+                                Result = accepted ? "Success" : (errorCode == "TIMEOUT" ? "Timeout" : "Failed"),
+                                ErrorCode = accepted ? null : (errorCode ?? "SNAPSHOT_REJECTED"),
+                                Initiator = initiator,
+                                AuthIdentity = "mtls_client",
+                            });
+
                         activeConn.CompleteRefreshWaiter(payload.RefreshSequence, accepted);
+
                         NotifySessionsChanged();
+                    }
+                    else if (envelope.Type == ProtocolMessageType.McpRefreshResponse)
+                    {
+                        var resp = BoundedMessageFramer.DeserializePayload<McpRefreshResponsePayload>(envelope);
+                        if (activeConn.TryTakeMatchedRefreshWaiter(
+                            resp.RefreshSequence,
+                            resp.RequestId,
+                            out var matchedMeta,
+                            out var waiter)
+                            && matchedMeta is not null
+                            && waiter is not null)
+                        {
+                            // McpRefreshResponse is strictly a failure/denial path; success is only
+                            // established when a new OverviewSnapshot is accepted by TryUpdateOverview.
+                            var result = resp.Accepted ? "Failed" : "Denied";
+                            var errorCode = resp.Accepted
+                                ? "PROTOCOL_VIOLATION"
+                                : (TransportAuditHelper.SanitizeErrorCode(resp.ErrorCode) ?? "REFRESH_NOT_AUTHORIZED");
+
+                            TransportAuditHelper.TryRecord(
+                                Options.Journal,
+                                new RequestTrace
+                                {
+                                    RequestId = matchedMeta.RequestId,
+                                    TimestampUtc = _timeProvider.GetUtcNow(),
+                                    Direction = "client_to_host",
+                                    SessionId = activeConn.AuditSessionId,
+                                    DeviceId = activeConn.AuditDeviceId,
+                                    PeerIpv4 = activeConn.RemotePeerIpv4,
+                                    Method = "refresh_snapshot",
+                                    Fields = ["overview"],
+                                    DurationMs = Math.Max(0, (long)(_timeProvider.GetUtcNow() - matchedMeta.StartedAtUtc).TotalMilliseconds),
+                                    Result = result,
+                                    ErrorCode = errorCode,
+                                    Initiator = "mcp",
+                                    AuthIdentity = "mtls_client",
+                                });
+
+                            waiter.TrySetResult(false);
+                        }
+                    }
+                    else if (envelope.Type == ProtocolMessageType.EndpointCheckResponse)
+                    {
+                        var resp = BoundedMessageFramer.DeserializePayload<EndpointCheckResponsePayload>(envelope);
+                        if (activeConn.TryTakeProbeWaiter(resp.RequestId, out var matchedRequestId, out var waiter)
+                            && waiter is not null)
+                        {
+                            TransportAuditHelper.TryRecord(
+                                Options.Journal,
+                                new RequestTrace
+                                {
+                                    RequestId = matchedRequestId,
+                                    TimestampUtc = _timeProvider.GetUtcNow(),
+                                    Direction = "client_to_host",
+                                    SessionId = activeConn.AuditSessionId,
+                                    DeviceId = activeConn.AuditDeviceId,
+                                    PeerIpv4 = activeConn.RemotePeerIpv4,
+                                    Method = "run_connectivity_test",
+                                    Fields = ["connectivityResults"],
+                                    ReturnedFieldCount = resp.Results?.Length,
+                                    Result = resp.Accepted ? "Success" : (string.Equals(resp.ErrorCode, "TIMEOUT", StringComparison.Ordinal) ? "Timeout" : "Denied"),
+                                    ErrorCode = resp.Accepted ? null : (TransportAuditHelper.SanitizeErrorCode(resp.ErrorCode) ?? "PROBE_NOT_AUTHORIZED"),
+                                    Initiator = "mcp",
+                                    AuthIdentity = "mtls_client",
+                                });
+
+                            waiter.TrySetResult(resp);
+                        }
                     }
                     else if (envelope.Type == ProtocolMessageType.EndSessionNotice)
                     {
                         explicitEnd = true;
                         SessionManager.EndSession(authenticatedSessionId, SessionEndReason.ClientDisconnected);
+                        TransportAuditHelper.RecordLifecycle(
+                            Options.Journal,
+                            _timeProvider.GetUtcNow(),
+                            "client_to_host",
+                            activeConn.AuditSessionId,
+                            activeConn.AuditDeviceId,
+                            activeConn.RemotePeerIpv4,
+                            "session.end",
+                            "Success",
+                            "mtls_client");
                         break;
                     }
                     else
@@ -817,7 +1633,8 @@ public sealed class DiagSpanTlsServer : IAsyncDisposable
         {
             if (activeConn is not null && authenticatedSessionId is not null)
             {
-                activeConn.FailAllRefreshWaiters();
+                activeConn.DetailsAssembler.DiscardPending();
+                activeConn.FailAllPendingWaiters();
                 if (_connections.TryRemove(KeyValuePair.Create(authenticatedSessionId, activeConn)))
                 {
                     if (!explicitEnd && !serverCt.IsCancellationRequested)
@@ -827,6 +1644,17 @@ public sealed class DiagSpanTlsServer : IAsyncDisposable
                         {
                             SessionManager.MarkTemporarilyOffline(authenticatedSessionId);
                         }
+
+                        TransportAuditHelper.RecordLifecycle(
+                            Options.Journal,
+                            _timeProvider.GetUtcNow(),
+                            "client_to_host",
+                            activeConn.AuditSessionId,
+                            activeConn.AuditDeviceId,
+                            activeConn.RemotePeerIpv4,
+                            "session.disconnect",
+                            "Success",
+                            "mtls_client");
                     }
 
                     NotifySessionsChanged();
@@ -1066,7 +1894,16 @@ public sealed class DiagSpanTlsServer : IAsyncDisposable
                         return null;
                     }
 
-                    var activeConn = new ActiveSessionConnection(committed.SessionId, clientKeyId, tcpClient, sslStream);
+                    var approvedGen = SessionManager.GetSession(committed.SessionId)?.ConnectionGeneration ?? 0;
+                    var activeConn = new ActiveSessionConnection(
+                        committed.SessionId,
+                        clientKeyId,
+                        approvedGen,
+                        remoteAddress,
+                        tcpClient,
+                        sslStream,
+                        _timeProvider,
+                        Options.DetailsAssemblyTimeout);
                     if (!await RegisterVerifyAndSendConnectReadyAsync(
                         activeConn,
                         committed.SessionId,
@@ -1269,6 +2106,71 @@ public sealed class DiagSpanTlsServer : IAsyncDisposable
         public void SetCompleted(bool succeeded) => _completionTcs.TrySetResult(succeeded);
     }
 
+    private static DiagnosticDetails? SanitizeReceivedDetails(DiagnosticDetails raw)
+    {
+        var projected = DetailPolicy.Project(raw, raw.Scopes);
+        if (projected is null)
+        {
+            return null;
+        }
+
+        string[]? safeAliases = null;
+        if (projected.Scopes.HasFlag(DiagnosticScopes.Connectivity))
+        {
+            var normalizedAliases = DetailsChunkCodec.NormalizeApprovedAliases(projected.ProbeAliases);
+            safeAliases = normalizedAliases.Length > 0 ? normalizedAliases : null;
+        }
+
+        return projected with
+        {
+            ProbeAliases = safeAliases,
+        };
+    }
+
+    private static ProbeResult[] SanitizeProbeResults(
+        ProbeResult[] rawResults,
+        string[] allowedTargets,
+        string[] allowedMethods)
+    {
+        var targetSet = new HashSet<string>(allowedTargets, StringComparer.OrdinalIgnoreCase);
+        var methodSet = new HashSet<string>(allowedMethods, StringComparer.OrdinalIgnoreCase);
+        var maxCount = Math.Min(9, allowedTargets.Length * allowedMethods.Length);
+        var results = new List<ProbeResult>(maxCount);
+
+        foreach (var item in rawResults)
+        {
+            if (item is null || results.Count >= maxCount)
+            {
+                break;
+            }
+
+            if (string.IsNullOrWhiteSpace(item.Target) || !targetSet.Contains(item.Target.Trim()))
+            {
+                continue;
+            }
+
+            if (string.IsNullOrWhiteSpace(item.Method) || !methodSet.Contains(item.Method.Trim()))
+            {
+                continue;
+            }
+
+            var canonicalTarget = allowedTargets.First(t => string.Equals(t, item.Target.Trim(), StringComparison.OrdinalIgnoreCase));
+            var canonicalMethod = item.Method.Trim().ToUpperInvariant();
+            var safeLatency = item.LatencyMs is >= 0 ? item.LatencyMs : null;
+            var safeError = item.Success ? null : TransportAuditHelper.SanitizeErrorCode(item.ErrorCode);
+
+            results.Add(new ProbeResult(
+                canonicalTarget,
+                canonicalMethod,
+                item.Success,
+                safeLatency,
+                safeError,
+                item.CheckedAtUtc));
+        }
+
+        return results.ToArray();
+    }
+
     private sealed class ActiveSessionConnection : IDisposable
     {
         private readonly TcpClient _tcpClient;
@@ -1276,34 +2178,107 @@ public sealed class DiagSpanTlsServer : IAsyncDisposable
         private readonly SemaphoreSlim _writeLock = new(1, 1);
         private readonly CancellationTokenSource _connCts = new();
         private readonly ConcurrentDictionary<long, TaskCompletionSource<bool>> _refreshWaiters = new();
+        private readonly ConcurrentDictionary<long, RefreshRequestMetadata> _refreshMetadata = new();
+        private readonly ConcurrentDictionary<string, TaskCompletionSource<EndpointCheckResponsePayload?>> _probeWaiters = new(StringComparer.Ordinal);
+        private readonly TimeProvider _timeProvider;
         private int _closed;
         private volatile bool _readyForRefresh;
 
-        public ActiveSessionConnection(string sessionId, string clientKeyId, TcpClient tcpClient, SslStream sslStream)
+        public ActiveSessionConnection(
+            string sessionId,
+            string clientKeyId,
+            long connectionGeneration,
+            string remoteAddress,
+            TcpClient tcpClient,
+            SslStream sslStream,
+            TimeProvider timeProvider,
+            TimeSpan detailsAssemblyTimeout)
         {
             SessionId = sessionId;
             ClientKeyId = clientKeyId;
+            ConnectionGeneration = connectionGeneration;
+            AuditSessionId = TransportAuditHelper.NewAuditSessionId();
+            AuditDeviceId = TransportAuditHelper.NewAuditDeviceId();
+            RemotePeerIpv4 = TransportAuditHelper.TryNormalizeIpv4(remoteAddress);
             _tcpClient = tcpClient;
             _sslStream = sslStream;
+            _timeProvider = timeProvider;
+            DetailsAssembler = new DetailsChunkAssembler(sessionId, timeProvider, detailsAssemblyTimeout);
         }
 
         public string SessionId { get; }
         public string ClientKeyId { get; }
+        public long ConnectionGeneration { get; }
+        public string AuditSessionId { get; }
+        public string AuditDeviceId { get; }
+        public string? RemotePeerIpv4 { get; }
+        public DetailsChunkAssembler DetailsAssembler { get; }
         public bool IsClosed => Volatile.Read(ref _closed) != 0;
         public bool IsReadyForRefresh => _readyForRefresh && !IsClosed;
         public CancellationToken CancellationToken => _connCts.Token;
 
         public void MarkReadyForRefresh() => _readyForRefresh = true;
 
-        public TaskCompletionSource<bool> RegisterRefreshWaiter(long sequence)
+        public TaskCompletionSource<bool> RegisterRefreshWaiter(long sequence, string? requestId = null, string? initiator = null)
         {
             var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             _refreshWaiters[sequence] = tcs;
+            if (!string.IsNullOrWhiteSpace(requestId))
+            {
+                _refreshMetadata[sequence] = new RefreshRequestMetadata(
+                    requestId,
+                    initiator ?? "manual_refresh",
+                    ConnectionGeneration,
+                    _timeProvider.GetUtcNow());
+            }
+
             return tcs;
+        }
+
+        public RefreshRequestMetadata? TryTakeRefreshMetadata(long sequence)
+        {
+            return _refreshMetadata.TryRemove(sequence, out var meta)
+                && meta.ConnectionGeneration == ConnectionGeneration
+                ? meta
+                : null;
+        }
+
+        public bool TryTakeMatchedRefreshWaiter(
+            long sequence,
+            string? payloadRequestId,
+            out RefreshRequestMetadata? matchedMeta,
+            out TaskCompletionSource<bool>? waiter)
+        {
+            matchedMeta = null;
+            waiter = null;
+
+            if (string.IsNullOrWhiteSpace(payloadRequestId))
+            {
+                return false;
+            }
+
+            var trimmedRequestId = payloadRequestId.Trim();
+            if (!_refreshMetadata.TryGetValue(sequence, out var meta)
+                || meta.ConnectionGeneration != ConnectionGeneration
+                || !string.Equals(meta.RequestId, trimmedRequestId, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            if (!_refreshWaiters.TryRemove(sequence, out var foundWaiter))
+            {
+                return false;
+            }
+
+            _refreshMetadata.TryRemove(KeyValuePair.Create(sequence, meta));
+            matchedMeta = meta;
+            waiter = foundWaiter;
+            return true;
         }
 
         public void CompleteRefreshWaiter(long sequence, bool accepted)
         {
+            _refreshMetadata.TryRemove(sequence, out _);
             if (_refreshWaiters.TryRemove(sequence, out var tcs))
             {
                 tcs.TrySetResult(accepted);
@@ -1312,19 +2287,68 @@ public sealed class DiagSpanTlsServer : IAsyncDisposable
 
         public void CancelRefreshWaiter(long sequence)
         {
+            _refreshMetadata.TryRemove(sequence, out _);
             if (_refreshWaiters.TryRemove(sequence, out var tcs))
             {
                 tcs.TrySetResult(false);
             }
         }
 
-        public void FailAllRefreshWaiters()
+        public TaskCompletionSource<EndpointCheckResponsePayload?> RegisterProbeWaiter(string requestId)
         {
+            var tcs = new TaskCompletionSource<EndpointCheckResponsePayload?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _probeWaiters[requestId] = tcs;
+            return tcs;
+        }
+
+        public bool TryTakeProbeWaiter(
+            string? payloadRequestId,
+            out string matchedRequestId,
+            out TaskCompletionSource<EndpointCheckResponsePayload?>? waiter)
+        {
+            matchedRequestId = string.Empty;
+            waiter = null;
+
+            if (string.IsNullOrWhiteSpace(payloadRequestId))
+            {
+                return false;
+            }
+
+            var trimmedRequestId = payloadRequestId.Trim();
+            if (!_probeWaiters.TryRemove(trimmedRequestId, out var foundWaiter))
+            {
+                return false;
+            }
+
+            matchedRequestId = trimmedRequestId;
+            waiter = foundWaiter;
+            return true;
+        }
+
+        public void CancelProbeWaiter(string requestId)
+        {
+            if (!string.IsNullOrWhiteSpace(requestId) && _probeWaiters.TryRemove(requestId, out var tcs))
+            {
+                tcs.TrySetResult(null);
+            }
+        }
+
+        public void FailAllPendingWaiters()
+        {
+            _refreshMetadata.Clear();
             foreach (var key in _refreshWaiters.Keys.ToArray())
             {
                 if (_refreshWaiters.TryRemove(key, out var tcs))
                 {
                     tcs.TrySetResult(false);
+                }
+            }
+
+            foreach (var key in _probeWaiters.Keys.ToArray())
+            {
+                if (_probeWaiters.TryRemove(key, out var tcs))
+                {
+                    tcs.TrySetResult(null);
                 }
             }
         }
@@ -1365,7 +2389,8 @@ public sealed class DiagSpanTlsServer : IAsyncDisposable
                 return;
             }
 
-            FailAllRefreshWaiters();
+            DetailsAssembler.DiscardPending();
+            FailAllPendingWaiters();
             try
             {
                 _connCts.Cancel();
@@ -1398,6 +2423,8 @@ public sealed class DiagSpanTlsServer : IAsyncDisposable
             _connCts.Dispose();
         }
     }
+
+    private sealed record RefreshRequestMetadata(string RequestId, string Initiator, long ConnectionGeneration, DateTimeOffset StartedAtUtc);
 }
 
 public sealed class DiagSpanTlsClient : IAsyncDisposable
@@ -1426,6 +2453,11 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
     private string? _sessionId;
     private string? _resumeToken;
     private DateTimeOffset? _sessionExpiresAtUtc;
+    private DiagnosticScopes _grantedScopes;
+    private string[] _approvedProbeAliases = Array.Empty<string>();
+    private string? _auditSessionId;
+    private string? _auditDeviceId;
+    private string? _peerIpv4;
     private volatile bool _allowReconnect;
 
     public DiagSpanTlsClient(
@@ -1629,6 +2661,9 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
                 var collectionCts = CancellationTokenSource.CreateLinkedTokenSource(sessionToken);
                 var collectionToken = collectionCts.Token;
                 var initialAckGate = new InitialAckGate(attemptCts.Token, sessionToken);
+                var auditSessionId = TransportAuditHelper.NewAuditSessionId();
+                var auditDeviceId = TransportAuditHelper.NewAuditDeviceId();
+                var peerIpv4 = TransportAuditHelper.TryNormalizeIpv4((tcpClient.Client.RemoteEndPoint as IPEndPoint)?.Address.ToString());
 
                 lock (_sessionSync)
                 {
@@ -1637,6 +2672,11 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
                     _sessionId = connectResp.SessionId;
                     _resumeToken = connectResp.ResumeToken;
                     _sessionExpiresAtUtc = connectResp.SessionExpiresAtUtc;
+                    _grantedScopes = DiagnosticScopes.None;
+                    _approvedProbeAliases = Array.Empty<string>();
+                    _auditSessionId = auditSessionId;
+                    _auditDeviceId = auditDeviceId;
+                    _peerIpv4 = peerIpv4;
                     _allowReconnect = false;
                     _sessionCts = sessionCts;
                     _collectionCts = collectionCts;
@@ -1650,7 +2690,13 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
                 _receiveLoopTask = Task.Run(() => ReceiveLoopAsync(sslStream, sessionToken, collectionToken, initialAckGate));
 
                 using var initialUploadCts = CancellationTokenSource.CreateLinkedTokenSource(attemptCts.Token, collectionToken);
-                var initialAccepted = await CollectAndSendOverviewAsync(0, initialUploadCts.Token, sessionToken).ConfigureAwait(false);
+                var initialRequestId = RequestJournal.NewId();
+                var initialAccepted = await CollectAndSendOverviewAsync(
+                    0,
+                    initialRequestId,
+                    "initial_report",
+                    initialUploadCts.Token,
+                    sessionToken).ConfigureAwait(false);
 
                 // Linearize final connect commit against CancelPendingConnect inside _sessionSync
                 // by atomically claiming _connectAttemptCts; once committed, post-success EOF no
@@ -1711,6 +2757,17 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
                 // _allowReconnect is opened synchronously by ReceiveLoopAsync upon receiving the matching
                 // accepted seq=0 OverviewAck (before notifying the awaiter). Never re-open it here so a
                 // subsequent EndSessionNotice or disconnect cannot be resurrected.
+                TransportAuditHelper.RecordLifecycle(
+                    Options.Journal,
+                    _timeProvider.GetUtcNow(),
+                    "client_to_host",
+                    auditSessionId,
+                    auditDeviceId,
+                    peerIpv4,
+                    "session.connect",
+                    "Success",
+                    "mtls_client");
+
                 return new SessionAuthResult(
                     Succeeded: true,
                     SessionId: returnedSessionId ?? connectResp.SessionId,
@@ -1859,6 +2916,9 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
                 var sessionToken = sessionCts.Token;
                 var collectionCts = CancellationTokenSource.CreateLinkedTokenSource(sessionToken);
                 var collectionToken = collectionCts.Token;
+                var resumedAuditSessionId = TransportAuditHelper.NewAuditSessionId();
+                var resumedPeerIpv4 = TransportAuditHelper.TryNormalizeIpv4((tcpClient.Client.RemoteEndPoint as IPEndPoint)?.Address.ToString());
+                string? resumedAuditDeviceId;
 
                 lock (_sessionSync)
                 {
@@ -1866,6 +2926,13 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
                     _sslStream = sslStream;
                     _resumeToken = resp.RotatedResumeToken;
                     _sessionExpiresAtUtc = resp.SessionExpiresAtUtc;
+                    // Old session-scoped MCP grants are invalidated on disconnect/reconnect.
+                    _grantedScopes = DiagnosticScopes.None;
+                    _approvedProbeAliases = Array.Empty<string>();
+                    _auditSessionId = resumedAuditSessionId;
+                    _auditDeviceId ??= TransportAuditHelper.NewAuditDeviceId();
+                    resumedAuditDeviceId = _auditDeviceId;
+                    _peerIpv4 = resumedPeerIpv4;
                     _sessionCts = sessionCts;
                     _collectionCts = collectionCts;
                     _activeSessionToken = sessionToken;
@@ -1875,6 +2942,17 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
 
                 UpdateState(SessionState.Connected, "Status.SharingOverview");
                 _receiveLoopTask = Task.Run(() => ReceiveLoopAsync(sslStream, sessionToken, collectionToken, initialAckGate: null));
+
+                TransportAuditHelper.RecordLifecycle(
+                    Options.Journal,
+                    _timeProvider.GetUtcNow(),
+                    "client_to_host",
+                    resumedAuditSessionId,
+                    resumedAuditDeviceId,
+                    resumedPeerIpv4,
+                    "session.resume",
+                    "Success",
+                    "mtls_client");
 
                 return new SessionAuthResult(
                     Succeeded: true,
@@ -1924,11 +3002,17 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
         SslStream? stream;
         Task? recvTask;
         bool alreadyDisconnecting;
+        string? auditSessionId;
+        string? auditDeviceId;
+        string? peerIpv4;
         var emitEnded = false;
 
         lock (_sessionSync)
         {
             alreadyDisconnecting = _isDisconnecting;
+            auditSessionId = _auditSessionId;
+            auditDeviceId = _auditDeviceId;
+            peerIpv4 = _peerIpv4;
             _allowReconnect = false;
             _isDisconnecting = true;
             ClearSessionSecrets();
@@ -1946,6 +3030,19 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
         if (emitEnded)
         {
             DrainStateNotifications();
+            if (!string.IsNullOrEmpty(auditSessionId))
+            {
+                TransportAuditHelper.RecordLifecycle(
+                    Options.Journal,
+                    _timeProvider.GetUtcNow(),
+                    "client_to_host",
+                    auditSessionId,
+                    auditDeviceId,
+                    peerIpv4,
+                    "session.disconnect",
+                    "Success",
+                    "mtls_client");
+            }
         }
 
         CancelPendingConnect();
@@ -2265,10 +3362,314 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
                     {
                         try
                         {
-                            await CollectAndSendOverviewAsync(req.RefreshSequence, collectionCt, sessionCt).ConfigureAwait(false);
+                            await CollectAndSendOverviewAsync(
+                                req.RefreshSequence,
+                                req.RequestId,
+                                "manual_refresh",
+                                collectionCt,
+                                sessionCt).ConfigureAwait(false);
                         }
                         catch
                         {
+                        }
+                    });
+                }
+                else if (envelope.Type == ProtocolMessageType.McpRefreshRequest)
+                {
+                    var req = BoundedMessageFramer.DeserializePayload<McpRefreshRequestPayload>(envelope);
+                    var resolvedReqId = TransportAuditHelper.NormalizeRequestId(req.RequestId);
+                    bool canStartRefresh;
+                    bool hasRefreshScope;
+                    string? auditSessionId;
+                    string? auditDeviceId;
+                    string? peerIpv4;
+
+                    lock (_sessionSync)
+                    {
+                        canStartRefresh = !_isDisconnecting
+                            && !_activeTransportExited
+                            && _state == SessionState.Connected
+                            && _activeSessionToken == sessionCt
+                            && !collectionCt.IsCancellationRequested;
+                        hasRefreshScope = _grantedScopes.HasFlag(DiagnosticScopes.Refresh);
+                        auditSessionId = _auditSessionId;
+                        auditDeviceId = _auditDeviceId;
+                        peerIpv4 = _peerIpv4;
+                    }
+
+                    if (!canStartRefresh)
+                    {
+                        continue;
+                    }
+
+                    // Client independently enforces Refresh authorization for MCP-dedicated refresh requests.
+                    if (!hasRefreshScope)
+                    {
+                        TransportAuditHelper.TryRecord(
+                            Options.Journal,
+                            new RequestTrace
+                            {
+                                RequestId = resolvedReqId,
+                                TimestampUtc = _timeProvider.GetUtcNow(),
+                                Direction = "client_to_host",
+                                SessionId = auditSessionId,
+                                DeviceId = auditDeviceId,
+                                PeerIpv4 = peerIpv4,
+                                Method = "refresh_snapshot",
+                                Fields = ["overview"],
+                                Result = "Denied",
+                                ErrorCode = "REFRESH_NOT_AUTHORIZED",
+                                Initiator = "mcp",
+                                AuthIdentity = "mtls_client",
+                            });
+
+                        try
+                        {
+                            var deny = BoundedMessageFramer.CreateEnvelope(
+                                ProtocolMessageType.McpRefreshResponse,
+                                new McpRefreshResponsePayload(
+                                    req.RefreshSequence,
+                                    resolvedReqId,
+                                    Accepted: false,
+                                    ErrorCode: "REFRESH_NOT_AUTHORIZED"));
+                            await WriteEnvelopeLockedAsync(sslStream, deny, Options.IoTimeout, sessionCt)
+                                .ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                        }
+
+                        continue;
+                    }
+
+                    _ = Task.Run(async () =>
+                    {
+                        var sentSnapshot = false;
+                        try
+                        {
+                            sentSnapshot = await CollectAndSendOverviewAsync(
+                                req.RefreshSequence,
+                                resolvedReqId,
+                                "mcp",
+                                collectionCt,
+                                sessionCt).ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                        }
+
+                        if (!sentSnapshot && !sessionCt.IsCancellationRequested)
+                        {
+                            try
+                            {
+                                var fail = BoundedMessageFramer.CreateEnvelope(
+                                    ProtocolMessageType.McpRefreshResponse,
+                                    new McpRefreshResponsePayload(
+                                        req.RefreshSequence,
+                                        resolvedReqId,
+                                        Accepted: false,
+                                        ErrorCode: "REFRESH_FAILED"));
+                                await WriteEnvelopeLockedAsync(sslStream, fail, Options.IoTimeout, sessionCt)
+                                    .ConfigureAwait(false);
+                            }
+                            catch
+                            {
+                            }
+                        }
+                    });
+                }
+                else if (envelope.Type == ProtocolMessageType.EndpointCheckRequest)
+                {
+                    var req = BoundedMessageFramer.DeserializePayload<EndpointCheckRequestPayload>(envelope);
+                    var resolvedReqId = TransportAuditHelper.NormalizeRequestId(req.RequestId);
+                    bool canStartProbe;
+                    DiagnosticScopes grantedScopes;
+                    string[] approvedAliases;
+                    string? auditSessionId;
+                    string? auditDeviceId;
+                    string? peerIpv4;
+
+                    lock (_sessionSync)
+                    {
+                        canStartProbe = !_isDisconnecting
+                            && !_activeTransportExited
+                            && _state == SessionState.Connected
+                            && _activeSessionToken == sessionCt
+                            && !collectionCt.IsCancellationRequested;
+                        grantedScopes = _grantedScopes;
+                        approvedAliases = _approvedProbeAliases;
+                        auditSessionId = _auditSessionId;
+                        auditDeviceId = _auditDeviceId;
+                        peerIpv4 = _peerIpv4;
+                    }
+
+                    if (!canStartProbe)
+                    {
+                        continue;
+                    }
+
+                    if (!grantedScopes.HasFlag(DiagnosticScopes.Connectivity)
+                        || OverviewCollector is not IEndpointChecks endpointChecks
+                        || !DetailsChunkCodec.TryValidateProbeRequest(
+                            req.Targets,
+                            req.Methods,
+                            approvedAliases,
+                            out var validTargets,
+                            out var validMethods,
+                            out var errCode))
+                    {
+                        var denyCode = !grantedScopes.HasFlag(DiagnosticScopes.Connectivity) || OverviewCollector is not IEndpointChecks
+                            ? "PROBE_NOT_AUTHORIZED"
+                            : "PROBE_NOT_AUTHORIZED";
+
+                        TransportAuditHelper.TryRecord(
+                            Options.Journal,
+                            new RequestTrace
+                            {
+                                RequestId = resolvedReqId,
+                                TimestampUtc = _timeProvider.GetUtcNow(),
+                                Direction = "client_to_host",
+                                SessionId = auditSessionId,
+                                DeviceId = auditDeviceId,
+                                PeerIpv4 = peerIpv4,
+                                Method = "run_connectivity_test",
+                                Fields = ["connectivityResults"],
+                                Result = "Denied",
+                                ErrorCode = denyCode,
+                                Initiator = "mcp",
+                                AuthIdentity = "mtls_client",
+                            });
+
+                        try
+                        {
+                            var deny = BoundedMessageFramer.CreateEnvelope(
+                                ProtocolMessageType.EndpointCheckResponse,
+                                new EndpointCheckResponsePayload(resolvedReqId, Accepted: false, Results: null, ErrorCode: denyCode));
+                            await WriteEnvelopeLockedAsync(sslStream, deny, Options.IoTimeout, sessionCt)
+                                .ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                        }
+
+                        continue;
+                    }
+
+                    _ = Task.Run(async () =>
+                    {
+                        var started = Stopwatch.StartNew();
+                        using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(collectionCt);
+                        probeCts.CancelAfter(Options.ProbeTimeout);
+
+                        var safeParams = new Dictionary<string, string>(StringComparer.Ordinal)
+                        {
+                            ["targets"] = string.Join(",", validTargets),
+                            ["methods"] = string.Join(",", validMethods),
+                        };
+
+                        try
+                        {
+                            var rawResults = await endpointChecks
+                                .CheckAsync(validTargets, validMethods, probeCts.Token)
+                                .ConfigureAwait(false);
+                            started.Stop();
+
+                            var boundedResults = BoundClientProbeResults(rawResults, validTargets, validMethods);
+                            var resp = BoundedMessageFramer.CreateEnvelope(
+                                ProtocolMessageType.EndpointCheckResponse,
+                                new EndpointCheckResponsePayload(resolvedReqId, Accepted: true, Results: boundedResults, ErrorCode: null));
+                            await WriteEnvelopeLockedAsync(sslStream, resp, Options.IoTimeout, sessionCt)
+                                .ConfigureAwait(false);
+
+                            TransportAuditHelper.TryRecord(
+                                Options.Journal,
+                                new RequestTrace
+                                {
+                                    RequestId = resolvedReqId,
+                                    TimestampUtc = _timeProvider.GetUtcNow(),
+                                    Direction = "client_to_host",
+                                    SessionId = auditSessionId,
+                                    DeviceId = auditDeviceId,
+                                    PeerIpv4 = peerIpv4,
+                                    Method = "run_connectivity_test",
+                                    Fields = ["connectivityResults"],
+                                    Parameters = safeParams,
+                                    ReturnedFieldCount = boundedResults.Length,
+                                    DurationMs = started.ElapsedMilliseconds,
+                                    Result = "Success",
+                                    Initiator = "mcp",
+                                    AuthIdentity = "mtls_client",
+                                });
+                        }
+                        catch (OperationCanceledException) when (probeCts.IsCancellationRequested && !collectionCt.IsCancellationRequested)
+                        {
+                            started.Stop();
+                            TransportAuditHelper.TryRecord(
+                                Options.Journal,
+                                new RequestTrace
+                                {
+                                    RequestId = resolvedReqId,
+                                    TimestampUtc = _timeProvider.GetUtcNow(),
+                                    Direction = "client_to_host",
+                                    SessionId = auditSessionId,
+                                    DeviceId = auditDeviceId,
+                                    PeerIpv4 = peerIpv4,
+                                    Method = "run_connectivity_test",
+                                    Fields = ["connectivityResults"],
+                                    Parameters = safeParams,
+                                    DurationMs = started.ElapsedMilliseconds,
+                                    Result = "Timeout",
+                                    ErrorCode = "TIMEOUT",
+                                    Initiator = "mcp",
+                                    AuthIdentity = "mtls_client",
+                                });
+
+                            try
+                            {
+                                var timeoutResp = BoundedMessageFramer.CreateEnvelope(
+                                    ProtocolMessageType.EndpointCheckResponse,
+                                    new EndpointCheckResponsePayload(resolvedReqId, Accepted: false, Results: null, ErrorCode: "TIMEOUT"));
+                                await WriteEnvelopeLockedAsync(sslStream, timeoutResp, Options.IoTimeout, sessionCt)
+                                    .ConfigureAwait(false);
+                            }
+                            catch
+                            {
+                            }
+                        }
+                        catch
+                        {
+                            started.Stop();
+                            TransportAuditHelper.TryRecord(
+                                Options.Journal,
+                                new RequestTrace
+                                {
+                                    RequestId = resolvedReqId,
+                                    TimestampUtc = _timeProvider.GetUtcNow(),
+                                    Direction = "client_to_host",
+                                    SessionId = auditSessionId,
+                                    DeviceId = auditDeviceId,
+                                    PeerIpv4 = peerIpv4,
+                                    Method = "run_connectivity_test",
+                                    Fields = ["connectivityResults"],
+                                    Parameters = safeParams,
+                                    DurationMs = started.ElapsedMilliseconds,
+                                    Result = "Failed",
+                                    ErrorCode = "PROBE_FAILED",
+                                    Initiator = "mcp",
+                                    AuthIdentity = "mtls_client",
+                                });
+
+                            try
+                            {
+                                var failResp = BoundedMessageFramer.CreateEnvelope(
+                                    ProtocolMessageType.EndpointCheckResponse,
+                                    new EndpointCheckResponsePayload(resolvedReqId, Accepted: false, Results: null, ErrorCode: "PROBE_FAILED"));
+                                await WriteEnvelopeLockedAsync(sslStream, failResp, Options.IoTimeout, sessionCt)
+                                    .ConfigureAwait(false);
+                            }
+                            catch
+                            {
+                            }
                         }
                     });
                 }
@@ -2276,8 +3677,14 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
                 {
                     serverEndedSession = true;
                     var emitEnded = false;
+                    string? auditSessionId;
+                    string? auditDeviceId;
+                    string? peerIpv4;
                     lock (_sessionSync)
                     {
+                        auditSessionId = _auditSessionId;
+                        auditDeviceId = _auditDeviceId;
+                        peerIpv4 = _peerIpv4;
                         initialAckGate?.MarkEnded();
                         if (_activeSessionToken == sessionCt)
                         {
@@ -2296,6 +3703,20 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
                     if (emitEnded)
                     {
                         DrainStateNotifications();
+                    }
+
+                    if (!string.IsNullOrEmpty(auditSessionId))
+                    {
+                        TransportAuditHelper.RecordLifecycle(
+                            Options.Journal,
+                            _timeProvider.GetUtcNow(),
+                            "host_to_client",
+                            auditSessionId,
+                            auditDeviceId,
+                            peerIpv4,
+                            "session.end",
+                            "Success",
+                            "mtls_server");
                     }
 
                     break;
@@ -2338,16 +3759,31 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
 
     private async Task<bool> CollectAndSendOverviewAsync(
         long refreshSequence,
+        string? requestId,
+        string initiator,
         CancellationToken operationCt,
         CancellationToken? expectedSessionToken = null)
     {
         operationCt.ThrowIfCancellationRequested();
 
+        var resolvedRequestId = TransportAuditHelper.NormalizeRequestId(requestId);
+        var started = Stopwatch.StartNew();
+
         SslStream? stream;
+        string? activeSessionId;
+        string? auditSessionId;
+        string? auditDeviceId;
+        string? peerIpv4;
+
         lock (_sessionSync)
         {
             stream = _sslStream;
+            activeSessionId = _sessionId;
+            auditSessionId = _auditSessionId;
+            auditDeviceId = _auditDeviceId;
+            peerIpv4 = _peerIpv4;
             if (stream is null
+                || string.IsNullOrEmpty(activeSessionId)
                 || _isDisconnecting
                 || _activeTransportExited
                 || _state != SessionState.Connected
@@ -2364,6 +3800,15 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
         var overview = await OverviewCollector.CollectAsync(ClientKeyId, operationCt).ConfigureAwait(false);
         operationCt.ThrowIfCancellationRequested();
 
+        DiagnosticDetails? boundedDetails = null;
+        byte[]? detailsUtf8 = null;
+        var locallyTruncated = false;
+
+        if (overview.Details is not null)
+        {
+            (boundedDetails, detailsUtf8, locallyTruncated) = DetailsChunkCodec.PrepareForWire(overview.Details);
+        }
+
         lock (_sessionSync)
         {
             if (_isDisconnecting
@@ -2373,22 +3818,74 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
             {
                 return false;
             }
+
+            _grantedScopes = boundedDetails?.Scopes ?? DiagnosticScopes.None;
+            _approvedProbeAliases = _grantedScopes.HasFlag(DiagnosticScopes.Connectivity)
+                ? DetailsChunkCodec.NormalizeApprovedAliases(boundedDetails?.ProbeAliases)
+                : Array.Empty<string>();
         }
 
         var ackTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         _ackWaiters[refreshSequence] = ackTcs;
 
+        var method = refreshSequence == 0
+            ? "collect.initial"
+            : string.Equals(initiator, "mcp", StringComparison.Ordinal)
+                ? "refresh_snapshot"
+                : "refresh.overview";
+        var fields = TransportAuditHelper.GetFieldsForOverview(overview, boundedDetails);
+
         try
         {
-            var envelope = BoundedMessageFramer.CreateEnvelope(
-                ProtocolMessageType.OverviewSnapshot,
-                new OverviewSnapshotPayload(refreshSequence, overview));
+            if (detailsUtf8 is not null && detailsUtf8.Length > 0)
+            {
+                var chunkEnvelopes = DetailsChunkCodec.CreateChunkEnvelopes(activeSessionId, refreshSequence, detailsUtf8);
+                var snapshotEnvelope = BoundedMessageFramer.CreateEnvelope(
+                    ProtocolMessageType.OverviewSnapshot,
+                    new OverviewSnapshotPayload(refreshSequence, overview, HasDetails: true, RequestId: resolvedRequestId));
 
-            await WriteEnvelopeLockedAsync(stream, envelope, Options.IoTimeout, operationCt).ConfigureAwait(false);
+                var batch = new List<ProtocolEnvelope>(chunkEnvelopes.Count + 1);
+                batch.AddRange(chunkEnvelopes);
+                batch.Add(snapshotEnvelope);
+
+                await WriteEnvelopesAtomicallyLockedAsync(stream, batch, Options.IoTimeout, operationCt).ConfigureAwait(false);
+            }
+            else
+            {
+                var envelope = BoundedMessageFramer.CreateEnvelope(
+                    ProtocolMessageType.OverviewSnapshot,
+                    new OverviewSnapshotPayload(refreshSequence, overview, HasDetails: false, RequestId: resolvedRequestId));
+
+                await WriteEnvelopeLockedAsync(stream, envelope, Options.IoTimeout, operationCt).ConfigureAwait(false);
+            }
 
             using var ackTimeout = CancellationTokenSource.CreateLinkedTokenSource(operationCt);
             ackTimeout.CancelAfter(Options.IoTimeout);
             var accepted = await ackTcs.Task.WaitAsync(ackTimeout.Token).ConfigureAwait(false);
+            started.Stop();
+
+            TransportAuditHelper.TryRecord(
+                Options.Journal,
+                new RequestTrace
+                {
+                    RequestId = resolvedRequestId,
+                    TimestampUtc = _timeProvider.GetUtcNow(),
+                    Direction = "client_to_host",
+                    SessionId = auditSessionId,
+                    DeviceId = auditDeviceId,
+                    PeerIpv4 = peerIpv4,
+                    Method = method,
+                    Fields = fields,
+                    ReturnedFieldCount = fields.Length,
+                    InspectedCount = TransportAuditHelper.CountInspectedEvents(overview, boundedDetails),
+                    Truncated = locallyTruncated || TransportAuditHelper.IsTruncated(overview, boundedDetails),
+                    Bytes = detailsUtf8?.Length,
+                    DurationMs = started.ElapsedMilliseconds,
+                    Result = accepted ? "Success" : "Failed",
+                    ErrorCode = accepted ? null : "SNAPSHOT_REJECTED",
+                    Initiator = initiator,
+                    AuthIdentity = "mtls_client",
+                });
 
             var emitSharing = false;
             lock (_sessionSync)
@@ -2419,8 +3916,70 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
         catch
         {
             _ackWaiters.TryRemove(refreshSequence, out _);
+            started.Stop();
+            TransportAuditHelper.TryRecord(
+                Options.Journal,
+                new RequestTrace
+                {
+                    RequestId = resolvedRequestId,
+                    TimestampUtc = _timeProvider.GetUtcNow(),
+                    Direction = "client_to_host",
+                    SessionId = auditSessionId,
+                    DeviceId = auditDeviceId,
+                    PeerIpv4 = peerIpv4,
+                    Method = method,
+                    Fields = fields,
+                    DurationMs = started.ElapsedMilliseconds,
+                    Result = "Failed",
+                    ErrorCode = "UPLOAD_FAILED",
+                    Initiator = initiator,
+                    AuthIdentity = "mtls_client",
+                });
             return false;
         }
+    }
+
+    private static ProbeResult[] BoundClientProbeResults(
+        ProbeResult[]? rawResults,
+        string[] allowedTargets,
+        string[] allowedMethods)
+    {
+        if (rawResults is null || rawResults.Length == 0)
+        {
+            return Array.Empty<ProbeResult>();
+        }
+
+        var targetSet = new HashSet<string>(allowedTargets, StringComparer.OrdinalIgnoreCase);
+        var methodSet = new HashSet<string>(allowedMethods, StringComparer.OrdinalIgnoreCase);
+        var maxCount = Math.Min(9, allowedTargets.Length * allowedMethods.Length);
+        var list = new List<ProbeResult>(maxCount);
+
+        foreach (var item in rawResults)
+        {
+            if (item is null || list.Count >= maxCount)
+            {
+                break;
+            }
+
+            if (string.IsNullOrWhiteSpace(item.Target) || !targetSet.Contains(item.Target.Trim()))
+            {
+                continue;
+            }
+
+            if (string.IsNullOrWhiteSpace(item.Method) || !methodSet.Contains(item.Method.Trim()))
+            {
+                continue;
+            }
+
+            var canonicalTarget = allowedTargets.First(t => string.Equals(t, item.Target.Trim(), StringComparison.OrdinalIgnoreCase));
+            var canonicalMethod = item.Method.Trim().ToUpperInvariant();
+            var safeLatency = item.LatencyMs is >= 0 ? item.LatencyMs : null;
+            var safeError = item.Success ? null : TransportAuditHelper.SanitizeErrorCode(item.ErrorCode);
+
+            list.Add(new ProbeResult(canonicalTarget, canonicalMethod, item.Success, safeLatency, safeError, item.CheckedAtUtc));
+        }
+
+        return list.ToArray();
     }
 
     private async Task CleanupFailedConnectAttemptAsync(TcpClient tcpClient, SslStream sslStream)
@@ -2445,6 +4004,26 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
         try
         {
             await BoundedMessageFramer.WriteEnvelopeAsync(stream, envelope, timeout, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    private async Task WriteEnvelopesAtomicallyLockedAsync(
+        SslStream stream,
+        IReadOnlyList<ProtocolEnvelope> envelopes,
+        TimeSpan timeout,
+        CancellationToken ct)
+    {
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            foreach (var envelope in envelopes)
+            {
+                await BoundedMessageFramer.WriteEnvelopeAsync(stream, envelope, timeout, ct).ConfigureAwait(false);
+            }
         }
         finally
         {
@@ -2521,6 +4100,8 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
         _sessionId = null;
         _resumeToken = null;
         _sessionExpiresAtUtc = null;
+        _grantedScopes = DiagnosticScopes.None;
+        _approvedProbeAliases = Array.Empty<string>();
     }
 
     private void FailAllAckWaiters()
@@ -2674,6 +4255,280 @@ public sealed class DiagSpanTlsClient : IAsyncDisposable
             catch
             {
             }
+        }
+    }
+}
+
+internal static class TransportSanitizer
+{
+    private static readonly Regex UncPathRegex = new(@"\\\\[A-Za-z0-9._-]+\\[^\s""'<>|]+", RegexOptions.Compiled);
+    private static readonly Regex UserProfileRegex = new(@"[A-Za-z]:\\Users\\[^\\\s""'<>|]+", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex SecretPatternRegex = new(@"(?i)(bearer\s+[A-Za-z0-9._~+/=-]+|(?:password|passwd|pwd|secret|token|apikey|api_key)\s*[:=]\s*[^\s,;""']+)", RegexOptions.Compiled);
+
+    public static string? SanitizeText(string? value, int maxLen)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return null;
+        }
+
+        var cleaned = StripControlChars(value.Trim());
+        cleaned = RedactSensitive(cleaned);
+        if (cleaned.Length > maxLen)
+        {
+            cleaned = cleaned[..maxLen];
+        }
+
+        return cleaned.Length == 0 ? null : cleaned;
+    }
+
+    public static string? SanitizeEventMessage(string? message, int maxLen)
+    {
+        if (string.IsNullOrWhiteSpace(message))
+        {
+            return null;
+        }
+
+        var cleaned = StripControlChars(message.Trim(), allowNewlines: true);
+        cleaned = RedactSensitive(cleaned);
+        if (cleaned.Length > maxLen)
+        {
+            cleaned = cleaned[..maxLen];
+        }
+
+        return cleaned.Length == 0 ? null : cleaned;
+    }
+
+    private static string RedactSensitive(string text)
+    {
+        var result = SecretPatternRegex.Replace(text, "[REDACTED]");
+        result = UncPathRegex.Replace(result, @"\\[REDACTED]");
+        result = UserProfileRegex.Replace(result, @"C:\Users\[REDACTED]");
+        return result;
+    }
+
+    private static string StripControlChars(string input, bool allowNewlines = false)
+    {
+        var chars = new char[input.Length];
+        var len = 0;
+        foreach (var ch in input)
+        {
+            if (char.IsControl(ch))
+            {
+                if (allowNewlines && (ch is '\r' or '\n' or '\t'))
+                {
+                    chars[len++] = ' ';
+                }
+
+                continue;
+            }
+
+            chars[len++] = ch;
+        }
+
+        return new string(chars, 0, len);
+    }
+}
+
+internal static class TransportAuditHelper
+{
+    public static string NewAuditSessionId()
+        => $"aud_{Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8))}";
+
+    public static string NewAuditDeviceId()
+        => $"dev_{Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8))}";
+
+    public static string NormalizeRequestId(string? candidate)
+    {
+        if (!string.IsNullOrWhiteSpace(candidate))
+        {
+            var trimmed = candidate.Trim();
+            if (trimmed.Length <= 64 && !trimmed.Contains("sess-", StringComparison.OrdinalIgnoreCase))
+            {
+                var valid = true;
+                foreach (var ch in trimmed)
+                {
+                    if (!char.IsLetterOrDigit(ch) && ch is not ('-' or '_'))
+                    {
+                        valid = false;
+                        break;
+                    }
+                }
+
+                if (valid)
+                {
+                    return trimmed;
+                }
+            }
+        }
+
+        return RequestJournal.NewId();
+    }
+
+    public static string? TryNormalizeIpv4(string? remoteAddress)
+    {
+        if (string.IsNullOrWhiteSpace(remoteAddress) || !IPAddress.TryParse(remoteAddress.Trim(), out var ip))
+        {
+            return null;
+        }
+
+        if (ip.IsIPv4MappedToIPv6)
+        {
+            ip = ip.MapToIPv4();
+        }
+
+        return ip.AddressFamily == AddressFamily.InterNetwork ? ip.ToString() : null;
+    }
+
+    public static string? SanitizeErrorCode(string? errorCode)
+    {
+        if (string.IsNullOrWhiteSpace(errorCode))
+        {
+            return null;
+        }
+
+        var trimmed = errorCode.Trim();
+        var chars = new char[Math.Min(trimmed.Length, 64)];
+        var len = 0;
+        foreach (var ch in trimmed)
+        {
+            if (len >= chars.Length)
+            {
+                break;
+            }
+
+            if (char.IsLetterOrDigit(ch) || ch is '_' or '-' or '.')
+            {
+                chars[len++] = ch;
+            }
+        }
+
+        return len > 0 ? new string(chars, 0, len) : null;
+    }
+
+    public static string MapErrorCategory(SafeErrorCategory category) => category switch
+    {
+        SafeErrorCategory.Timeout => "TIMEOUT",
+        SafeErrorCategory.MessageTooLarge => "MESSAGE_TOO_LARGE",
+        SafeErrorCategory.ProtocolViolation => "PROTOCOL_VIOLATION",
+        SafeErrorCategory.SessionEnded => "SESSION_ENDED",
+        _ => "INTERNAL_ERROR",
+    };
+
+    public static string[] GetFieldsForScopes(DiagnosticScopes scopes)
+    {
+        var fields = new List<string>(8) { "overview" };
+        if (scopes.HasFlag(DiagnosticScopes.Identity)) fields.Add("identity");
+        if (scopes.HasFlag(DiagnosticScopes.Events)) fields.Add("events");
+        if (scopes.HasFlag(DiagnosticScopes.Network)) fields.Add("network");
+        if (scopes.HasFlag(DiagnosticScopes.SystemInfo)) fields.Add("systemInfo");
+        if (scopes.HasFlag(DiagnosticScopes.Connectivity)) fields.Add("probeAliases");
+        if (scopes.HasFlag(DiagnosticScopes.SecurityEvents)) fields.Add("securityEvents");
+        if (scopes.HasFlag(DiagnosticScopes.ProcessArguments)) fields.Add("processArguments");
+        return fields.ToArray();
+    }
+
+    public static string[] GetFieldsForOverview(SystemOverview overview, DiagnosticDetails? details)
+    {
+        var fields = new List<string>(8) { "overview" };
+        if (overview.Diagnostics is not null)
+        {
+            fields.Add("diagnostics");
+        }
+
+        if (details is not null)
+        {
+            if (details.Scopes.HasFlag(DiagnosticScopes.Identity)) fields.Add("identity");
+            if (details.Scopes.HasFlag(DiagnosticScopes.Events)) fields.Add("events");
+            if (details.Scopes.HasFlag(DiagnosticScopes.Network)) fields.Add("network");
+            if (details.Scopes.HasFlag(DiagnosticScopes.SystemInfo)) fields.Add("systemInfo");
+            if (details.Scopes.HasFlag(DiagnosticScopes.Connectivity)) fields.Add("probeAliases");
+            if (details.Scopes.HasFlag(DiagnosticScopes.SecurityEvents)) fields.Add("securityEvents");
+            if (details.Scopes.HasFlag(DiagnosticScopes.ProcessArguments)) fields.Add("processArguments");
+        }
+
+        return fields.ToArray();
+    }
+
+    public static int? CountInspectedEvents(SystemOverview overview, DiagnosticDetails? details)
+    {
+        var count = 0;
+        var hasAny = false;
+        if (overview.Diagnostics?.SystemEvents.IsAvailable == true && overview.Diagnostics.SystemEvents.Value is not null)
+        {
+            count += overview.Diagnostics.SystemEvents.Value.InspectedEventCount;
+            hasAny = true;
+        }
+
+        if (overview.Diagnostics?.ApplicationEvents.IsAvailable == true && overview.Diagnostics.ApplicationEvents.Value is not null)
+        {
+            count += overview.Diagnostics.ApplicationEvents.Value.InspectedEventCount;
+            hasAny = true;
+        }
+
+        if (details?.Events is not null)
+        {
+            count += details.Events.Length;
+            hasAny = true;
+        }
+
+        return hasAny ? count : null;
+    }
+
+    public static bool IsTruncated(SystemOverview overview, DiagnosticDetails? details)
+    {
+        var diagTrunc = overview.Diagnostics?.Processes.Value?.Truncated == true
+            || overview.Diagnostics?.SystemEvents.Value?.Truncated == true
+            || overview.Diagnostics?.ApplicationEvents.Value?.Truncated == true;
+        var detailTrunc = details?.EventsTruncated == true
+            || details?.Network?.Truncated == true
+            || details?.SystemInfo?.Truncated == true;
+        return diagTrunc || detailTrunc;
+    }
+
+    public static void RecordLifecycle(
+        RequestJournal? journal,
+        DateTimeOffset timestampUtc,
+        string direction,
+        string? auditSessionId,
+        string? auditDeviceId,
+        string? peerIpv4,
+        string method,
+        string result,
+        string authIdentity)
+    {
+        TryRecord(
+            journal,
+            new RequestTrace
+            {
+                RequestId = RequestJournal.NewId(),
+                TimestampUtc = timestampUtc,
+                Direction = direction,
+                SessionId = auditSessionId,
+                DeviceId = auditDeviceId,
+                PeerIpv4 = peerIpv4,
+                Method = method,
+                Fields = ["session"],
+                Result = result,
+                Initiator = "lifecycle",
+                AuthIdentity = authIdentity,
+            });
+    }
+
+    public static void TryRecord(RequestJournal? journal, RequestTrace entry)
+    {
+        if (journal is null)
+        {
+            return;
+        }
+
+        try
+        {
+            journal.Record(entry);
+        }
+        catch
+        {
+            // Never let audit journal I/O failures disrupt diagnostic transport availability.
         }
     }
 }

@@ -22,25 +22,74 @@ internal static partial class OverviewSanitizer
     private static readonly DateTimeOffset MaxAllowedTimestampUtc = new(2100, 1, 1, 0, 0, 0, TimeSpan.Zero);
     private static readonly TimeSpan MaxAllowedUptime = TimeSpan.FromDays(36500);
 
-    public static McpDeviceSummary ToDeviceSummary(string deviceId, DeviceSessionSnapshot snapshot)
+    public static McpDeviceSummary ToDeviceSummary(
+        string deviceId,
+        DeviceSessionSnapshot snapshot,
+        DiagnosticScopes allowedScopes = DiagnosticScopes.None)
     {
         var overview = snapshot.LatestOverview;
         var clientVersion = SanitizeVersion(overview?.ClientVersion ?? snapshot.ClientVersion);
         var windowsMajor = SanitizeWindowsMajorVersion(overview?.WindowsVersion);
         var architecture = SanitizeArchitecture(overview?.OsArchitecture);
         var collectedAt = SanitizeCollectedAtUtc(overview?.CollectedAtUtc);
+        var lastSeen = SanitizeCollectedAtUtc(snapshot.LastSeenAtUtc);
+
+        var effectiveScopes = (overview?.Details?.Scopes ?? DiagnosticScopes.None) & allowedScopes;
+        string? hostname = null;
+        if (effectiveScopes.HasFlag(DiagnosticScopes.Identity)
+            && overview?.ComputerName is { IsAvailable: true } computerNameField)
+        {
+            hostname = DetailsSanitizer.SanitizeHostname(computerNameField.Value);
+        }
 
         return new McpDeviceSummary(
             DeviceId: deviceId,
             ClientVersion: clientVersion.Value,
             WindowsMajorVersion: windowsMajor.Value,
             OsArchitecture: architecture.Value,
-            CollectedAtUtc: collectedAt);
+            CollectedAtUtc: collectedAt,
+            Hostname: hostname,
+            LastSeenUtc: lastSeen);
     }
 
-    public static McpDeviceOverviewResult ToDeviceOverview(string deviceId, DeviceSessionSnapshot snapshot)
+    public static McpDeviceOverviewResult ToDeviceOverview(
+        string deviceId,
+        DeviceSessionSnapshot snapshot,
+        DiagnosticScopes allowedScopes = DiagnosticScopes.None,
+        DateTimeOffset? utcNow = null)
     {
         var overview = snapshot.LatestOverview;
+        var effectiveScopes = (overview?.Details?.Scopes ?? DiagnosticScopes.None) & allowedScopes;
+        var projected = McpDetailPolicyBridge.Project(overview?.Details, effectiveScopes);
+
+        McpSanitizedField<string> hostname;
+        McpSanitizedField<string> domainName;
+        McpSanitizedField<string> lastBootTime;
+
+        if (!effectiveScopes.HasFlag(DiagnosticScopes.Identity))
+        {
+            hostname = new McpSanitizedField<string>(null, StatusRestrictedByPolicy);
+            domainName = new McpSanitizedField<string>(null, StatusRestrictedByPolicy);
+            lastBootTime = new McpSanitizedField<string>(null, StatusRestrictedByPolicy);
+        }
+        else
+        {
+            hostname = SanitizeHostnameField(overview?.ComputerName);
+            var safeDomain = DetailsSanitizer.SanitizeRedactedText(projected?.DomainName, 128, allowNewlines: false);
+            domainName = safeDomain is not null
+                ? new McpSanitizedField<string>(safeDomain, StatusAvailable)
+                : new McpSanitizedField<string>(null, StatusUnavailable);
+            var safeBoot = SanitizeCollectedAtUtc(projected?.LastBootTime);
+            lastBootTime = safeBoot is not null
+                ? new McpSanitizedField<string>(safeBoot, StatusAvailable)
+                : new McpSanitizedField<string>(null, StatusUnavailable);
+        }
+
+        long? snapshotAgeSeconds = null;
+        if (utcNow is DateTimeOffset now && snapshot.LastReceivedAtUtc is DateTimeOffset receivedAt)
+        {
+            snapshotAgeSeconds = Math.Max(0L, (long)Math.Floor((now - receivedAt).TotalSeconds));
+        }
 
         return new McpDeviceOverviewResult(
             DeviceId: deviceId,
@@ -50,7 +99,30 @@ internal static partial class OverviewSanitizer
             OsArchitecture: SanitizeArchitecture(overview?.OsArchitecture),
             UptimeSeconds: SanitizeUptimeSeconds(overview?.Uptime),
             CollectedAtUtc: SanitizeCollectedAtUtc(overview?.CollectedAtUtc),
-            Diagnostics: SanitizeDiagnostics(overview?.Diagnostics));
+            Diagnostics: SanitizeDiagnostics(overview?.Diagnostics),
+            Hostname: hostname,
+            DomainName: domainName,
+            LastBootTime: lastBootTime,
+            SnapshotAgeSeconds: snapshotAgeSeconds,
+            ProbeAliases: projected?.ProbeAliases);
+    }
+
+    internal static McpSanitizedField<string> SanitizeHostnameField(OverviewField<string>? field)
+    {
+        if (field is null)
+        {
+            return new McpSanitizedField<string>(null, StatusUnavailable);
+        }
+
+        if (!field.IsAvailable)
+        {
+            return new McpSanitizedField<string>(null, MapUnavailableStatus(field.Status));
+        }
+
+        var safe = DetailsSanitizer.SanitizeHostname(field.Value);
+        return safe is not null
+            ? new McpSanitizedField<string>(safe, StatusAvailable)
+            : new McpSanitizedField<string>(null, StatusUnavailable);
     }
 
     internal static McpDiagnosticsSummary? SanitizeDiagnostics(SystemDiagnosticsSummary? diagnostics)

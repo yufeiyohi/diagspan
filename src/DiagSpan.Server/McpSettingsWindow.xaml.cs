@@ -6,6 +6,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Threading;
+using DiagSpan.Core.Overview;
 using DiagSpan.Core.Security;
 using DiagSpan.Core.Sessions;
 using DiagSpan.Mcp;
@@ -101,11 +102,21 @@ public sealed partial class McpSettingsWindow : Window
             ? run.UsedPersistentToken
             : _draftState.UsePersistentToken;
 
+        if (run.IsRunning)
+        {
+            ApplyPermissionSelections(run.AllowedScopes, run.AllowAudit, run.AllowAuditDetail);
+        }
+        else
+        {
+            ClearPermissionSelections();
+        }
+
         // Never access CurrentUser\My certificate store or private keys in default loopback mode.
-        if (effectiveMode == McpListenMode.LanRemoteHttps)
+        if (IsLan(effectiveMode))
         {
             PopulateLanListenIps(run.IsRunning ? run.ListenAddressText : _draftState.SelectedLanListenIp);
-            PopulateMatchingCertificates(run.IsRunning ? run.CertThumbprint : _draftState.SelectedCertThumbprint);
+            if (GetSelectedListenMode() == McpListenMode.LanRemoteHttps)
+                PopulateMatchingCertificates(run.IsRunning ? run.CertThumbprint : _draftState.SelectedCertThumbprint);
         }
 
         Loaded += OnDialogLoaded;
@@ -175,8 +186,12 @@ public sealed partial class McpSettingsWindow : Window
         RefreshRequestLog(entries, force: false);
     }
 
+    private static bool IsLan(McpListenMode mode)
+        => mode is McpListenMode.LanRemoteHttps or McpListenMode.LanRemoteHttp;
+
     private McpListenMode GetSelectedListenMode()
     {
+        if (ModeLanHttpRadio.IsChecked == true) return McpListenMode.LanRemoteHttp;
         if (ModeLanRemoteRadio.IsChecked == true)
         {
             return McpListenMode.LanRemoteHttps;
@@ -194,6 +209,7 @@ public sealed partial class McpSettingsWindow : Window
     {
         ModeLoopbackIPv4Radio.IsChecked = mode == McpListenMode.LoopbackIPv4;
         ModeLoopbackIPv6Radio.IsChecked = mode == McpListenMode.LoopbackIPv6;
+        ModeLanHttpRadio.IsChecked = mode == McpListenMode.LanRemoteHttp;
         ModeLanRemoteRadio.IsChecked = mode == McpListenMode.LanRemoteHttps;
     }
 
@@ -259,7 +275,7 @@ public sealed partial class McpSettingsWindow : Window
         var run = _getRunSnapshot();
         var isRunning = run.IsRunning;
         var effectiveMode = isRunning ? run.Mode : GetSelectedListenMode();
-        var requireRemoteConsent = effectiveMode == McpListenMode.LanRemoteHttps;
+        var requireRemoteConsent = IsLan(effectiveMode);
 
         var previouslyChecked = new HashSet<string>(StringComparer.Ordinal);
         if (!preserveUncheckedDefault && !isRunning)
@@ -309,6 +325,7 @@ public sealed partial class McpSettingsWindow : Window
                         displayName: live.DisplayName,
                         localOnlyTag: localTag,
                         identifierSubtitle: BuildSessionSubtitle(live),
+                        authorizedScopesSummary: BuildSessionAuthorizedScopesSummary(live),
                         opaqueDeviceId: hasOpaqueId ? opaqueId : null,
                         statusNote: hasOpaqueId ? string.Empty : GetStr("McpSessionOfflineNow"),
                         isSelected: true,
@@ -321,6 +338,7 @@ public sealed partial class McpSettingsWindow : Window
                         displayName: McpSessionGrant.FormatShortSessionId(sessionId),
                         localOnlyTag: string.Empty,
                         identifierSubtitle: sessionId,
+                        authorizedScopesSummary: GetStr("McpSessionScopesUnavailable"),
                         opaqueDeviceId: null,
                         statusNote: GetStr("McpSessionOfflineNow"),
                         isSelected: true,
@@ -334,7 +352,7 @@ public sealed partial class McpSettingsWindow : Window
             var selectableSessions = McpSessionGrant.GetSelectableOnlineSessions(
                 allVisibleSessions,
                 DateTimeOffset.UtcNow,
-                requireRemoteConsent);
+                requireRemoteConsent, requireHttpConsent: effectiveMode == McpListenMode.LanRemoteHttp);
 
             foreach (var live in selectableSessions)
             {
@@ -343,6 +361,7 @@ public sealed partial class McpSettingsWindow : Window
                     displayName: live.DisplayName,
                     localOnlyTag: localTag,
                     identifierSubtitle: BuildSessionSubtitle(live),
+                    authorizedScopesSummary: BuildSessionAuthorizedScopesSummary(live),
                     opaqueDeviceId: null,
                     statusNote: string.Empty,
                     isSelected: previouslyChecked.Contains(live.SessionId),
@@ -363,8 +382,13 @@ public sealed partial class McpSettingsWindow : Window
         var run = snapshot ?? _getRunSnapshot();
         var isRunning = run.IsRunning;
         var mode = isRunning ? run.Mode : GetSelectedListenMode();
-        var isRemoteMode = mode == McpListenMode.LanRemoteHttps;
+        var isRemoteMode = IsLan(mode);
+        var http = mode == McpListenMode.LanRemoteHttp;
         var canEditConfig = !isRunning && !_isBusy;
+        ModeLanHttpRadio.IsEnabled = canEditConfig;
+        LanCertificatePanel.Visibility = LanHttpsWarning.Visibility = http ? Visibility.Collapsed : Visibility.Visible;
+        LanHttpWarning.Visibility = http ? Visibility.Visible : Visibility.Collapsed;
+        if (http) PersistentTokenCheckBox.IsChecked = false;
 
         McpDialogStatusText.Text = isRunning ? GetStr("McpStatusRunning") : GetStr("McpStatusStopped");
         McpDialogStatusBadge.Background = GetBrush(isRunning ? "StatusOnlineBrush" : "StatusNeutralBrush");
@@ -397,6 +421,24 @@ public sealed partial class McpSettingsWindow : Window
         {
             item.IsSelectionEditable = canEditConfig;
         }
+
+        if (isRunning)
+        {
+            ApplyPermissionSelections(run.AllowedScopes, run.AllowAudit, run.AllowAuditDetail);
+        }
+
+        ScopeIdentityCheckBox.IsEnabled = canEditConfig;
+        ScopeEventsCheckBox.IsEnabled = canEditConfig;
+        ScopeNetworkCheckBox.IsEnabled = canEditConfig;
+        ScopeSystemInfoCheckBox.IsEnabled = canEditConfig;
+        ScopeSecurityEventsCheckBox.IsEnabled = canEditConfig && ScopeEventsCheckBox.IsChecked == true;
+        ScopeProcessArgumentsCheckBox.IsEnabled = canEditConfig && ScopeSystemInfoCheckBox.IsChecked == true;
+        if (ScopeEventsCheckBox.IsChecked != true) ScopeSecurityEventsCheckBox.IsChecked = false;
+        if (ScopeSystemInfoCheckBox.IsChecked != true) ScopeProcessArgumentsCheckBox.IsChecked = false;
+        ScopeRefreshCheckBox.IsEnabled = canEditConfig;
+        ScopeConnectivityCheckBox.IsEnabled = canEditConfig;
+        AllowAuditCheckBox.IsEnabled = canEditConfig;
+        AllowAuditDetailCheckBox.IsEnabled = canEditConfig;
 
         var devicePort = _getDeviceListenerPort();
         var devicePortText = devicePort.HasValue
@@ -436,7 +478,7 @@ public sealed partial class McpSettingsWindow : Window
             {
                 McpListenMode.LoopbackIPv4 => IPAddress.Loopback,
                 McpListenMode.LoopbackIPv6 => IPAddress.IPv6Loopback,
-                McpListenMode.LanRemoteHttps when LanListenIpComboBox.SelectedItem is string ipText
+                McpListenMode.LanRemoteHttps or McpListenMode.LanRemoteHttp when LanListenIpComboBox.SelectedItem is string ipText
                     && McpNetworkAndCertServices.TryParseStrictRfc1918IPv4(ipText, out var parsedLanIp) => parsedLanIp,
                 _ => null,
             };
@@ -460,7 +502,7 @@ public sealed partial class McpSettingsWindow : Window
         var savedTokenExists = SafeHasSavedPersistentToken();
         var usePersistent = PersistentTokenCheckBox.IsChecked == true;
 
-        PersistentTokenCheckBox.IsEnabled = !isRunning && !_isBusy;
+        PersistentTokenCheckBox.IsEnabled = !isRunning && !_isBusy && GetSelectedListenMode() != McpListenMode.LanRemoteHttp;
         ResetPersistentTokenButton.IsEnabled = !isRunning && !_isBusy && savedTokenExists;
         ForgetPersistentTokenButton.IsEnabled = !isRunning && !_isBusy && savedTokenExists;
 
@@ -622,38 +664,110 @@ public sealed partial class McpSettingsWindow : Window
         }
 
         ClearInlineError();
-        if (GetSelectedListenMode() == McpListenMode.LanRemoteHttps)
+        if (IsLan(GetSelectedListenMode()))
         {
             PopulateLanListenIps(LanListenIpComboBox.SelectedItem as string ?? _draftState.SelectedLanListenIp);
-            PopulateMatchingCertificates(HttpsCertComboBox.SelectedValue as string ?? _draftState.SelectedCertThumbprint);
+            if (GetSelectedListenMode() == McpListenMode.LanRemoteHttps)
+                PopulateMatchingCertificates(HttpsCertComboBox.SelectedValue as string ?? _draftState.SelectedCertThumbprint);
         }
 
-        // Switching listen mode always clears selected sessions and re-filters by required consent level.
+        // Switching listen mode always clears selected sessions and tiered permission toggles.
+        ClearPermissionSelections();
         RefreshFromServerState(preserveUncheckedDefault: true);
+    }
+
+    private void OnPermissionCheckBoxClick(object sender, RoutedEventArgs e)
+    {
+        if (!_isInitializing && IsInitialized && !_isBusy && !_isClosed)
+        {
+            ClearInlineError();
+            UpdateUiState();
+        }
+    }
+
+    private DiagnosticScopes GetSelectedDiagnosticScopes()
+    {
+        var scopes = DiagnosticScopes.None;
+        if (ScopeIdentityCheckBox.IsChecked == true)
+        {
+            scopes |= DiagnosticScopes.Identity;
+        }
+
+        if (ScopeEventsCheckBox.IsChecked == true)
+        {
+            scopes |= DiagnosticScopes.Events;
+        }
+
+        if (ScopeNetworkCheckBox.IsChecked == true)
+        {
+            scopes |= DiagnosticScopes.Network;
+        }
+
+        if (ScopeSystemInfoCheckBox.IsChecked == true)
+        {
+            scopes |= DiagnosticScopes.SystemInfo;
+        }
+
+        if (ScopeRefreshCheckBox.IsChecked == true)
+        {
+            scopes |= DiagnosticScopes.Refresh;
+        }
+
+        if (ScopeConnectivityCheckBox.IsChecked == true)
+        {
+            scopes |= DiagnosticScopes.Connectivity;
+        }
+
+        if (scopes.HasFlag(DiagnosticScopes.Events) && ScopeSecurityEventsCheckBox.IsChecked == true)
+            scopes |= DiagnosticScopes.SecurityEvents;
+        if (scopes.HasFlag(DiagnosticScopes.SystemInfo) && ScopeProcessArgumentsCheckBox.IsChecked == true)
+            scopes |= DiagnosticScopes.ProcessArguments;
+        return scopes;
+    }
+
+    private void ApplyPermissionSelections(DiagnosticScopes scopes, bool allowAudit, bool allowAuditDetail)
+    {
+        ScopeIdentityCheckBox.IsChecked = (scopes & DiagnosticScopes.Identity) != 0;
+        ScopeEventsCheckBox.IsChecked = (scopes & DiagnosticScopes.Events) != 0;
+        ScopeNetworkCheckBox.IsChecked = (scopes & DiagnosticScopes.Network) != 0;
+        ScopeSystemInfoCheckBox.IsChecked = (scopes & DiagnosticScopes.SystemInfo) != 0;
+        ScopeSecurityEventsCheckBox.IsChecked = scopes.HasFlag(DiagnosticScopes.SecurityEvents);
+        ScopeProcessArgumentsCheckBox.IsChecked = scopes.HasFlag(DiagnosticScopes.ProcessArguments);
+        ScopeRefreshCheckBox.IsChecked = (scopes & DiagnosticScopes.Refresh) != 0;
+        ScopeConnectivityCheckBox.IsChecked = (scopes & DiagnosticScopes.Connectivity) != 0;
+        AllowAuditCheckBox.IsChecked = allowAudit;
+        AllowAuditDetailCheckBox.IsChecked = allowAuditDetail;
+    }
+
+    private void ClearPermissionSelections()
+    {
+        ApplyPermissionSelections(DiagnosticScopes.None, allowAudit: false, allowAuditDetail: false);
     }
 
     private void OnRefreshLanOptionsClick(object sender, RoutedEventArgs e)
     {
-        if (_isInitializing || !IsInitialized || _isBusy || _isClosed || GetSelectedListenMode() != McpListenMode.LanRemoteHttps)
+        if (_isInitializing || !IsInitialized || _isBusy || _isClosed || !IsLan(GetSelectedListenMode()))
         {
             return;
         }
 
         ClearInlineError();
         PopulateLanListenIps(LanListenIpComboBox.SelectedItem as string);
-        PopulateMatchingCertificates(HttpsCertComboBox.SelectedValue as string);
+        if (GetSelectedListenMode() == McpListenMode.LanRemoteHttps)
+            PopulateMatchingCertificates(HttpsCertComboBox.SelectedValue as string);
         UpdateUiState();
     }
 
     private void OnLanListenIpSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_isInitializing || !IsInitialized || _isBusy || _isClosed || GetSelectedListenMode() != McpListenMode.LanRemoteHttps)
+        if (_isInitializing || !IsInitialized || _isBusy || _isClosed || !IsLan(GetSelectedListenMode()))
         {
             return;
         }
 
         ClearInlineError();
-        PopulateMatchingCertificates(HttpsCertComboBox.SelectedValue as string);
+        if (GetSelectedListenMode() == McpListenMode.LanRemoteHttps)
+            PopulateMatchingCertificates(HttpsCertComboBox.SelectedValue as string);
         UpdateUiState();
     }
 
@@ -665,7 +779,8 @@ public sealed partial class McpSettingsWindow : Window
         }
 
         ClearInlineError();
-        PopulateMatchingCertificates(HttpsCertComboBox.SelectedValue as string);
+        if (GetSelectedListenMode() == McpListenMode.LanRemoteHttps)
+            PopulateMatchingCertificates(HttpsCertComboBox.SelectedValue as string);
         UpdateUiState();
     }
 
@@ -751,7 +866,7 @@ public sealed partial class McpSettingsWindow : Window
         try
         {
             // Generates template with <TOKEN> placeholder only; never embeds real token.
-            var template = McpClientConfig.Build(endpoint, workBuddy);
+            var template = McpClientConfig.Build(endpoint, workBuddy, GetSelectedListenMode() == McpListenMode.LanRemoteHttp);
             TryCopyToClipboard(template, GetStr("StatusMcpConfigCopied"));
         }
         catch
@@ -860,7 +975,7 @@ public sealed partial class McpSettingsWindow : Window
         string? allowedClientIpText = null;
         string? certThumbprint = null;
 
-        if (mode == McpListenMode.LanRemoteHttps)
+        if (IsLan(mode))
         {
             lanListenIpText = LanListenIpComboBox.SelectedItem as string;
             if (!McpNetworkAndCertServices.TryParseStrictRfc1918IPv4(lanListenIpText, out var parsedLanIp)
@@ -871,27 +986,34 @@ public sealed partial class McpSettingsWindow : Window
             }
 
             allowedClientIpText = AllowedClientIpTextBox.Text?.Trim();
-            if (!McpNetworkAndCertServices.TryParseStrictRfc1918IPv4(allowedClientIpText, out var parsedClientIp))
-            {
-                ShowInlineError(GetStr("ErrorMcpAllowedClientIpInvalid"));
-                return;
-            }
-
-            if (parsedClientIp!.Equals(parsedLanIp!))
+            if (McpNetworkAndCertServices.TryParseStrictRfc1918IPv4(allowedClientIpText, out var singleClientIp)
+                && singleClientIp!.Equals(parsedLanIp!))
             {
                 ShowInlineError(GetStr("ErrorMcpAllowedClientEqualsListenIp"));
                 return;
             }
 
-            certThumbprint = HttpsCertComboBox.SelectedValue as string;
-            if (string.IsNullOrWhiteSpace(certThumbprint))
+            if (!PeerAllowlist.IsValid(allowedClientIpText, parsedLanIp!))
             {
-                ShowInlineError(GetStr("ErrorMcpCertInvalid"));
+                ShowInlineError(GetStr("ErrorMcpAllowedClientIpInvalid"));
                 return;
+            }
+
+            if (mode == McpListenMode.LanRemoteHttps)
+            {
+                certThumbprint = HttpsCertComboBox.SelectedValue as string;
+                if (string.IsNullOrWhiteSpace(certThumbprint))
+                {
+                    ShowInlineError(GetStr("ErrorMcpCertInvalid"));
+                    return;
+                }
             }
         }
 
         var usePersistentToken = PersistentTokenCheckBox.IsChecked == true;
+        var allowedScopes = GetSelectedDiagnosticScopes();
+        var allowAudit = AllowAuditCheckBox.IsChecked == true;
+        var allowAuditDetail = AllowAuditDetailCheckBox.IsChecked == true;
         _draftState = CaptureDraftState();
         _isBusy = true;
         _isTokenRevealed = false;
@@ -905,7 +1027,10 @@ public sealed partial class McpSettingsWindow : Window
             AllowedRemoteIpText: allowedClientIpText,
             CertThumbprint: certThumbprint,
             UsePersistentToken: usePersistentToken,
-            SelectedSessionIds: selectedIds);
+            SelectedSessionIds: selectedIds,
+            AllowedScopes: allowedScopes,
+            AllowAudit: allowAudit,
+            AllowAuditDetail: allowAuditDetail);
 
         McpDialogStartOutcome outcome;
         try
@@ -975,6 +1100,7 @@ public sealed partial class McpSettingsWindow : Window
             return;
         }
 
+        ClearPermissionSelections();
         ShowInlineStatus(GetStr("StatusMcpStoppedAction"));
         RefreshFromServerState(preserveUncheckedDefault: true);
         RefreshRequestLog(_getRequestLogSnapshot(), force: true);
@@ -1179,6 +1305,57 @@ public sealed partial class McpSettingsWindow : Window
         DialogErrorTextBlock.Visibility = Visibility.Collapsed;
     }
 
+    private string BuildSessionAuthorizedScopesSummary(DeviceSessionSnapshot session)
+    {
+        var details = session.LatestOverview?.Details;
+        var scopes = details?.Scopes ?? DiagnosticScopes.None;
+        if (scopes == DiagnosticScopes.None)
+        {
+            return GetStr("McpSessionScopesBasicOnly");
+        }
+
+        var tags = new List<string>(8);
+        if ((scopes & DiagnosticScopes.Identity) != 0)
+        {
+            tags.Add(GetStr("ScopeTagIdentity"));
+        }
+
+        if ((scopes & DiagnosticScopes.Events) != 0)
+        {
+            tags.Add(GetStr("ScopeTagEvents"));
+        }
+
+        if ((scopes & DiagnosticScopes.Network) != 0)
+        {
+            tags.Add(GetStr("ScopeTagNetwork"));
+        }
+
+        if ((scopes & DiagnosticScopes.SystemInfo) != 0)
+        {
+            tags.Add(GetStr("ScopeTagSystemInfo"));
+        }
+
+        if (scopes.HasFlag(DiagnosticScopes.SecurityEvents)) tags.Add(GetStr("ScopeTagSecurityEvents"));
+        if (scopes.HasFlag(DiagnosticScopes.ProcessArguments)) tags.Add(GetStr("ScopeTagProcessArguments"));
+        if ((scopes & DiagnosticScopes.Refresh) != 0)
+        {
+            tags.Add(GetStr("ScopeTagRefresh"));
+        }
+
+        if ((scopes & DiagnosticScopes.Connectivity) != 0)
+        {
+            var aliasCount = details?.ProbeAliases?.Length ?? 0;
+            tags.Add(aliasCount > 0
+                ? string.Format(CultureInfo.CurrentCulture, GetStr("ScopeTagConnectivityWithAliasesFormat"), aliasCount)
+                : GetStr("ScopeTagConnectivity"));
+        }
+
+        return string.Format(
+            CultureInfo.CurrentCulture,
+            GetStr("McpSessionScopesFormat"),
+            string.Join(" · ", tags));
+    }
+
     private static string BuildSessionSubtitle(DeviceSessionSnapshot session)
     {
         var shortDeviceId = SpkiFingerprint.ShortId(session.ClientKeyId);
@@ -1208,7 +1385,10 @@ public sealed partial class McpSettingsWindow : Window
         string? AllowedRemoteIpText,
         string? CertThumbprint,
         bool UsePersistentToken,
-        IReadOnlyList<string> SelectedSessionIds);
+        IReadOnlyList<string> SelectedSessionIds,
+        DiagnosticScopes AllowedScopes,
+        bool AllowAudit,
+        bool AllowAuditDetail);
 
     internal sealed record McpDialogStartOutcome(bool Succeeded, string? SafeErrorMessage);
 
@@ -1226,7 +1406,10 @@ public sealed partial class McpSettingsWindow : Window
             accessToken: null,
             grantedSessionIds: Array.Empty<string>(),
             deviceIdBySessionId: new Dictionary<string, string>(StringComparer.Ordinal),
-            requestLogSnapshot: Array.Empty<McpRequestEntry>());
+            requestLogSnapshot: Array.Empty<McpRequestEntry>(),
+            allowedScopes: DiagnosticScopes.None,
+            allowAudit: false,
+            allowAuditDetail: false);
 
         public McpRunUiSnapshot(
             bool isRunning,
@@ -1240,7 +1423,10 @@ public sealed partial class McpSettingsWindow : Window
             string? accessToken,
             IReadOnlyCollection<string> grantedSessionIds,
             IReadOnlyDictionary<string, string> deviceIdBySessionId,
-            IReadOnlyList<McpRequestEntry> requestLogSnapshot)
+            IReadOnlyList<McpRequestEntry> requestLogSnapshot,
+            DiagnosticScopes allowedScopes = DiagnosticScopes.None,
+            bool allowAudit = false,
+            bool allowAuditDetail = false)
         {
             IsRunning = isRunning;
             Mode = mode;
@@ -1254,6 +1440,9 @@ public sealed partial class McpSettingsWindow : Window
             GrantedSessionIds = grantedSessionIds;
             DeviceIdBySessionId = deviceIdBySessionId;
             RequestLogSnapshot = requestLogSnapshot;
+            AllowedScopes = allowedScopes;
+            AllowAudit = allowAudit;
+            AllowAuditDetail = allowAuditDetail;
         }
 
         public bool IsRunning { get; }
@@ -1268,6 +1457,9 @@ public sealed partial class McpSettingsWindow : Window
         public IReadOnlyCollection<string> GrantedSessionIds { get; }
         public IReadOnlyDictionary<string, string> DeviceIdBySessionId { get; }
         public IReadOnlyList<McpRequestEntry> RequestLogSnapshot { get; }
+        public DiagnosticScopes AllowedScopes { get; }
+        public bool AllowAudit { get; }
+        public bool AllowAuditDetail { get; }
 
         // Never expose AccessToken through ToString().
         public override string ToString() => nameof(McpRunUiSnapshot);
@@ -1312,6 +1504,7 @@ public sealed partial class McpSettingsWindow : Window
             string displayName,
             string localOnlyTag,
             string identifierSubtitle,
+            string authorizedScopesSummary,
             string? opaqueDeviceId,
             string statusNote,
             bool isSelected,
@@ -1321,6 +1514,7 @@ public sealed partial class McpSettingsWindow : Window
             DisplayName = displayName;
             LocalOnlyTag = localOnlyTag;
             IdentifierSubtitle = identifierSubtitle;
+            AuthorizedScopesSummary = authorizedScopesSummary;
             OpaqueDeviceId = opaqueDeviceId ?? string.Empty;
             StatusNote = statusNote;
             _isSelected = isSelected;
@@ -1333,6 +1527,7 @@ public sealed partial class McpSettingsWindow : Window
         public string DisplayName { get; }
         public string LocalOnlyTag { get; }
         public string IdentifierSubtitle { get; }
+        public string AuthorizedScopesSummary { get; }
         public string OpaqueDeviceId { get; }
         public string StatusNote { get; }
 

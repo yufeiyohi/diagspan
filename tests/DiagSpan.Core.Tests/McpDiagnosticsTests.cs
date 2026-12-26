@@ -67,9 +67,22 @@ public sealed class McpDiagnosticsTests
 
         using var client = new HttpClient();
 
-        // Still exactly 2 tools exposed
+        // Exact 10 built-in tools exposed
         var tools = await ListToolNamesAsync(client, host);
-        Assert.Equal(["get_overview", "list_devices"], tools.OrderBy(static t => t, StringComparer.Ordinal).ToArray());
+        Assert.Equal(
+            [
+                "get_events",
+                "get_network_diagnostics",
+                "get_overview",
+                "get_refresh_status",
+                "get_request_detail",
+                "get_request_logs",
+                "get_system_diagnostics",
+                "list_devices",
+                "refresh_snapshot",
+                "run_connectivity_test",
+            ],
+            tools.OrderBy(static t => t, StringComparer.Ordinal).ToArray());
 
         // 1. With diagnostics
         var (payloadWithDiag, rawWithDiag) = await CallGetOverviewAsync(client, host, devWithDiag);

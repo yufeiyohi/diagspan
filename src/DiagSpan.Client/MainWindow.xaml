@@ -165,12 +165,209 @@
                                        FontWeight="SemiBold"
                                        TextWrapping="Wrap" />
                         </CheckBox>
+                        <CheckBox x:Name="AllowLanHttpCheckBox"
+                                  IsChecked="False"
+                                  IsEnabled="False"
+                                  Foreground="{DynamicResource TextPrimaryBrush}"
+                                  VerticalContentAlignment="Top"
+                                  Margin="22,8,0,0"
+                                  Checked="OnRemoteMcpConsentCheckChanged"
+                                  Unchecked="OnRemoteMcpConsentCheckChanged">
+                            <TextBlock Text="{DynamicResource OptionAllowLanHttp}"
+                                       FontWeight="SemiBold"
+                                       TextWrapping="Wrap" />
+                        </CheckBox>
 
                         <TextBlock Text="{DynamicResource RemoteMcpConsentDetails}"
                                    Foreground="{DynamicResource TextSecondaryBrush}"
                                    FontSize="12"
                                    TextWrapping="Wrap"
                                    Margin="44,4,0,0" />
+
+                        <Border Height="1"
+                                Background="{DynamicResource BorderSubtleBrush}"
+                                Margin="22,10,0,10" />
+
+                        <!-- Six Optional Per-Session Detail Permissions (Default Off, Not Saved) -->
+                        <StackPanel Margin="22,0,0,0">
+                            <TextBlock Text="{DynamicResource SectionDetailScopesTitle}"
+                                       FontWeight="SemiBold"
+                                       FontSize="12.5"
+                                       Margin="0,0,0,2" />
+                            <TextBlock Text="{DynamicResource DetailScopesHint}"
+                                       Foreground="{DynamicResource TextSecondaryBrush}"
+                                       FontSize="11.5"
+                                       TextWrapping="Wrap"
+                                       Margin="0,0,0,6" />
+
+                            <CheckBox x:Name="ScopeIdentityCheckBox"
+                                      IsChecked="False"
+                                      IsEnabled="False"
+                                      Foreground="{DynamicResource TextPrimaryBrush}"
+                                      Margin="0,2,0,2"
+                                      Checked="OnDetailScopeCheckChanged"
+                                      Unchecked="OnDetailScopeCheckChanged">
+                                <TextBlock Text="{DynamicResource OptionScopeIdentity}" TextWrapping="Wrap" />
+                            </CheckBox>
+
+                            <CheckBox x:Name="ScopeEventsCheckBox"
+                                      IsChecked="False"
+                                      IsEnabled="False"
+                                      Foreground="{DynamicResource TextPrimaryBrush}"
+                                      Margin="0,2,0,2"
+                                      Checked="OnDetailScopeCheckChanged"
+                                      Unchecked="OnDetailScopeCheckChanged">
+                                <TextBlock Text="{DynamicResource OptionScopeEvents}" TextWrapping="Wrap" />
+                            </CheckBox>
+                            <CheckBox x:Name="ScopeSecurityEventsCheckBox"
+                                      IsChecked="False"
+                                      IsEnabled="False"
+                                      Foreground="{DynamicResource TextPrimaryBrush}"
+                                      Margin="0,2,0,2"
+                                      Checked="OnDetailScopeCheckChanged"
+                                      Unchecked="OnDetailScopeCheckChanged">
+                                <TextBlock Text="{DynamicResource OptionScopeSecurityEvents}" TextWrapping="Wrap" />
+                            </CheckBox>
+                            <StackPanel x:Name="EventRulesPanel" Margin="20,2,0,6" Visibility="Collapsed">
+                                <TextBlock Text="{DynamicResource EventRulesHint}" TextWrapping="Wrap" />
+                                <TextBox x:Name="EventRulesTextBox" IsEnabled="False" AcceptsReturn="True" MaxLength="3120" MinLines="2" MaxLines="4" VerticalScrollBarVisibility="Auto" />
+                            </StackPanel>
+
+                            <CheckBox x:Name="ScopeNetworkCheckBox"
+                                      IsChecked="False"
+                                      IsEnabled="False"
+                                      Foreground="{DynamicResource TextPrimaryBrush}"
+                                      Margin="0,2,0,2"
+                                      Checked="OnDetailScopeCheckChanged"
+                                      Unchecked="OnDetailScopeCheckChanged">
+                                <TextBlock Text="{DynamicResource OptionScopeNetwork}" TextWrapping="Wrap" />
+                            </CheckBox>
+
+                            <CheckBox x:Name="ScopeSystemInfoCheckBox"
+                                      IsChecked="False"
+                                      IsEnabled="False"
+                                      Foreground="{DynamicResource TextPrimaryBrush}"
+                                      Margin="0,2,0,2"
+                                      Checked="OnDetailScopeCheckChanged"
+                                      Unchecked="OnDetailScopeCheckChanged">
+                                <TextBlock Text="{DynamicResource OptionScopeSystemInfo}" TextWrapping="Wrap" />
+                            </CheckBox>
+                            <CheckBox x:Name="ScopeProcessArgumentsCheckBox"
+                                      IsChecked="False"
+                                      IsEnabled="False"
+                                      Foreground="{DynamicResource TextPrimaryBrush}"
+                                      Margin="0,2,0,2"
+                                      Checked="OnDetailScopeCheckChanged"
+                                      Unchecked="OnDetailScopeCheckChanged">
+                                <TextBlock Text="{DynamicResource OptionScopeProcessArguments}" TextWrapping="Wrap" />
+                            </CheckBox>
+
+                            <CheckBox x:Name="ScopeRefreshCheckBox"
+                                      IsChecked="False"
+                                      IsEnabled="False"
+                                      Foreground="{DynamicResource TextPrimaryBrush}"
+                                      Margin="0,2,0,2"
+                                      Checked="OnDetailScopeCheckChanged"
+                                      Unchecked="OnDetailScopeCheckChanged">
+                                <TextBlock Text="{DynamicResource OptionScopeRefresh}" TextWrapping="Wrap" />
+                            </CheckBox>
+
+                            <CheckBox x:Name="ScopeConnectivityCheckBox"
+                                      IsChecked="False"
+                                      IsEnabled="False"
+                                      Foreground="{DynamicResource TextPrimaryBrush}"
+                                      Margin="0,2,0,2"
+                                      Checked="OnDetailScopeCheckChanged"
+                                      Unchecked="OnDetailScopeCheckChanged">
+                                <TextBlock Text="{DynamicResource OptionScopeConnectivity}" TextWrapping="Wrap" />
+                            </CheckBox>
+
+                            <!-- Local-Only Connectivity Destination Panel (Primary alias: service) -->
+                            <Border x:Name="ConnectivityConfigPanel"
+                                    Visibility="Collapsed"
+                                    Background="{DynamicResource SubtleSurfaceBrush}"
+                                    BorderBrush="{DynamicResource BorderSubtleBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="4"
+                                    Padding="10"
+                                    Margin="20,6,0,2">
+                                <StackPanel>
+                                    <TextBlock Text="{DynamicResource ConnectivityScopeHint}"
+                                               Foreground="{DynamicResource TextSecondaryBrush}"
+                                               FontSize="11.5"
+                                               TextWrapping="Wrap"
+                                               Margin="0,0,0,8" />
+
+                                    <CheckBox x:Name="ConnectivityAllowDnsCheckBox"
+                                              IsChecked="False"
+                                              IsEnabled="False"
+                                              Foreground="{DynamicResource TextPrimaryBrush}"
+                                              Margin="0,0,0,4"
+                                              Checked="OnConnectivityMethodCheckChanged"
+                                              Unchecked="OnConnectivityMethodCheckChanged">
+                                        <TextBlock Text="{DynamicResource OptionConnectivityAllowDns}" TextWrapping="Wrap" />
+                                    </CheckBox>
+                                    <TextBlock Text="{DynamicResource LabelConnectivityDomain}"
+                                               Foreground="{DynamicResource TextSecondaryBrush}"
+                                               FontSize="11.5"
+                                               Margin="20,0,0,2" />
+                                    <TextBox x:Name="ConnectivityDomainTextBox"
+                                             IsEnabled="False"
+                                             Padding="6,4"
+                                             Margin="20,0,0,8" />
+
+                                    <CheckBox x:Name="ConnectivityAllowTcpCheckBox"
+                                              IsChecked="False"
+                                              IsEnabled="False"
+                                              Foreground="{DynamicResource TextPrimaryBrush}"
+                                              Margin="0,0,0,4"
+                                              Checked="OnConnectivityMethodCheckChanged"
+                                              Unchecked="OnConnectivityMethodCheckChanged">
+                                        <TextBlock Text="{DynamicResource OptionConnectivityAllowTcp}" TextWrapping="Wrap" />
+                                    </CheckBox>
+
+                                    <CheckBox x:Name="ConnectivityAllowIcmpCheckBox"
+                                              IsChecked="False"
+                                              IsEnabled="False"
+                                              Foreground="{DynamicResource TextPrimaryBrush}"
+                                              Margin="0,0,0,6"
+                                              Checked="OnConnectivityMethodCheckChanged"
+                                              Unchecked="OnConnectivityMethodCheckChanged">
+                                        <TextBlock Text="{DynamicResource OptionConnectivityAllowIcmp}" TextWrapping="Wrap" />
+                                    </CheckBox>
+
+                                    <Grid Margin="20,0,0,0">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="10" />
+                                            <ColumnDefinition Width="100" />
+                                        </Grid.ColumnDefinitions>
+
+                                        <StackPanel Grid.Column="0">
+                                            <TextBlock Text="{DynamicResource LabelConnectivityPrivateIp}"
+                                                       Foreground="{DynamicResource TextSecondaryBrush}"
+                                                       FontSize="11.5"
+                                                       Margin="0,0,0,2" />
+                                            <TextBox x:Name="ConnectivityPrivateIpTextBox"
+                                                     IsEnabled="False"
+                                                     Padding="6,4" />
+                                        </StackPanel>
+
+                                        <StackPanel Grid.Column="2">
+                                            <TextBlock Text="{DynamicResource LabelConnectivityTcpPort}"
+                                                       Foreground="{DynamicResource TextSecondaryBrush}"
+                                                       FontSize="11.5"
+                                                       Margin="0,0,0,2" />
+                                            <TextBox x:Name="ConnectivityTcpPortTextBox"
+                                                     IsEnabled="False"
+                                                     Padding="6,4" />
+                                        </StackPanel>
+                                    </Grid>
+                                    <TextBlock Text="{DynamicResource AdditionalChecksHint}" Margin="0,6,0,3" TextWrapping="Wrap" />
+                                    <TextBox x:Name="AdditionalChecksTextBox" IsEnabled="False" AcceptsReturn="True" MaxLength="1280" MinLines="2" MaxLines="4" VerticalScrollBarVisibility="Auto" />
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
                     </StackPanel>
                 </Border>
 

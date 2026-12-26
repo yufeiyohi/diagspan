@@ -18,16 +18,20 @@ public sealed class McpNetworkPolicy
     private const string ServerAuthEkuOid = "1.3.6.1.5.5.7.3.1";
     private const int PersistentTokenHexLength = 64;
 
+    private readonly PeerAllowlistMatcher? _peerAllowlist;
+
     private McpNetworkPolicy(
         IPAddress listenAddress,
         bool isLoopback,
         bool useTls,
-        IPAddress? allowedRemoteAddress)
+        IPAddress? allowedRemoteAddress,
+        PeerAllowlistMatcher? peerAllowlist = null)
     {
         ListenAddress = listenAddress;
         IsLoopback = isLoopback;
         UseTls = useTls;
         AllowedRemoteAddress = allowedRemoteAddress;
+        _peerAllowlist = peerAllowlist;
     }
 
     public IPAddress ListenAddress { get; }
@@ -148,12 +152,25 @@ public sealed class McpNetworkPolicy
             ?? throw new ArgumentException("ListenAddress is required.", nameof(options));
         var utcNow = (timeProvider ?? TimeProvider.System).GetUtcNow();
 
+        if (options.AllowLanHttp && (IsAllowedLoopbackAddress(listenAddress)
+            || options.ServerCertificate is not null || options.PersistentTokenProvider is not null))
+        {
+            throw new ArgumentException("LAN HTTP requires a private listener and a temporary token, without a certificate.", nameof(options));
+        }
+
         if (IsAllowedLoopbackAddress(listenAddress))
         {
             if (options.AllowedRemoteAddress is not null)
             {
                 throw new ArgumentException(
                     "AllowedRemoteAddress cannot be configured when listening on a loopback address.",
+                    nameof(options));
+            }
+
+            if (options.AllowedPeerIpv4 is not null)
+            {
+                throw new ArgumentException(
+                    "AllowedPeerIpv4 cannot be configured when listening on a loopback address.",
                     nameof(options));
             }
 
@@ -169,7 +186,7 @@ public sealed class McpNetworkPolicy
                 allowedRemoteAddress: null);
         }
 
-        // Cross-machine mode: strictly assigned local RFC1918 IPv4 + mandatory TLS cert + single distinct RFC1918 remote IP.
+        // Cross-machine mode: strictly assigned local RFC1918 IPv4 + TLS unless explicitly opted into LAN HTTP + RFC1918 source allowlist.
         if (!IsRfc1918Ipv4(listenAddress))
         {
             throw new ArgumentException(
@@ -203,35 +220,68 @@ public sealed class McpNetworkPolicy
                 nameof(options));
         }
 
-        var allowedRemote = options.AllowedRemoteAddress;
-        if (allowedRemote is null || !IsRfc1918Ipv4(allowedRemote))
+        var hasAllowedRemote = options.AllowedRemoteAddress is not null;
+        var hasAllowedPeerIpv4 = options.AllowedPeerIpv4 is not null;
+        if (hasAllowedRemote && hasAllowedPeerIpv4)
         {
             throw new ArgumentException(
-                "Non-loopback MCP listening requires an explicit RFC1918 IPv4 AllowedRemoteAddress.",
+                "AllowedRemoteAddress and AllowedPeerIpv4 are mutually exclusive.",
                 nameof(options));
         }
 
-        if (allowedRemote.Equals(listenAddress))
+        if (!hasAllowedRemote && !hasAllowedPeerIpv4)
         {
             throw new ArgumentException(
-                "AllowedRemoteAddress cannot be the same as ListenAddress.",
+                "Non-loopback MCP listening requires an explicit RFC1918 IPv4 AllowedRemoteAddress or a valid AllowedPeerIpv4 allowlist.",
                 nameof(options));
         }
 
-        if (options.ServerCertificate is null)
+        IPAddress? allowedRemote = null;
+        PeerAllowlistMatcher? peerAllowlist = null;
+
+        if (hasAllowedRemote)
+        {
+            allowedRemote = options.AllowedRemoteAddress;
+            if (allowedRemote is null || !IsRfc1918Ipv4(allowedRemote))
+            {
+                throw new ArgumentException(
+                    "Non-loopback MCP listening requires an explicit RFC1918 IPv4 AllowedRemoteAddress.",
+                    nameof(options));
+            }
+
+            if (allowedRemote.Equals(listenAddress))
+            {
+                throw new ArgumentException(
+                    "AllowedRemoteAddress cannot be the same as ListenAddress.",
+                    nameof(options));
+            }
+        }
+        else if (!PeerAllowlist.TryParse(options.AllowedPeerIpv4, listenAddress, out peerAllowlist)
+            || peerAllowlist is null)
+        {
+            throw new ArgumentException(
+                "AllowedPeerIpv4 must be a valid comma-separated list of RFC1918 IPv4 addresses or /24-/32 subnets that does not include ListenAddress.",
+                nameof(options));
+        }
+
+        if (!options.AllowLanHttp && options.ServerCertificate is null)
         {
             throw new ArgumentException(
                 "Non-loopback MCP listening requires a valid HTTPS ServerCertificate.",
                 nameof(options));
         }
 
-        ValidateServerCertificate(options.ServerCertificate, listenAddress, utcNow);
+        if (!options.AllowLanHttp)
+        {
+            ValidateServerCertificate(options.ServerCertificate!, listenAddress, utcNow);
+        }
 
         return new McpNetworkPolicy(
             listenAddress,
             isLoopback: false,
-            useTls: true,
-            allowedRemoteAddress: allowedRemote);
+            useTls: !options.AllowLanHttp,
+            allowedRemoteAddress: allowedRemote,
+            peerAllowlist: peerAllowlist);
     }
 
     public static void ValidateServerCertificate(
@@ -352,7 +402,14 @@ public sealed class McpNetworkPolicy
             return false;
         }
 
-        if (remoteAddress.Equals(AllowedRemoteAddress))
+        if (_peerAllowlist is not null)
+        {
+            if (_peerAllowlist.Contains(remoteAddress))
+            {
+                return true;
+            }
+        }
+        else if (remoteAddress.Equals(AllowedRemoteAddress))
         {
             return true;
         }

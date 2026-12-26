@@ -3,12 +3,15 @@ using System.Net;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Threading.RateLimiting;
+using DiagSpan.Core.Audit;
 using DiagSpan.Core.Sessions;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -183,7 +186,10 @@ public sealed class McpHost : IAsyncDisposable
     {
         var policy = _options.Validate(_timeProvider);
         var (token, tokenSha256) = ResolveToken();
-        var registry = new OpaqueDeviceSessionRegistry(_sessionsProvider, _timeProvider);
+        IReadOnlyList<DeviceSessionSnapshot> EligibleSessions() => !_options.AllowLanHttp
+            ? _sessionsProvider()
+            : _sessionsProvider().Where(s => s.LatestOverview is { RemoteMcpConsent: true, LanHttpConsent: true, Diagnostics: not null }).ToArray();
+        var registry = new OpaqueDeviceSessionRegistry(EligibleSessions, _timeProvider);
         var rateLimiter = new FixedWindowRateLimiter(new FixedWindowRateLimiterOptions
         {
             PermitLimit = _options.RateLimitPermitLimit,
@@ -193,6 +199,15 @@ public sealed class McpHost : IAsyncDisposable
             AutoReplenishment = true,
         });
         var concurrencyGate = new SemaphoreSlim(_options.MaxConcurrentRequests, _options.MaxConcurrentRequests);
+        var hostShutdownCts = new CancellationTokenSource();
+        var cursorCodec = new McpCursorCodec();
+        var auditSessionId = $"aud_{RequestJournal.NewId()}";
+        var runStartedAtUtc = _timeProvider.GetUtcNow();
+        var authIdentity = _options.PersistentTokenProvider is not null ? "bearer_persistent" : "bearer_ephemeral";
+        var httpContextAccessor = new HttpContextAccessor();
+        var journal = _options.AuditJournalOverride
+            ?? (_options.Journal is not null ? new RequestJournalAdapter(_options.Journal) : null);
+        McpRefreshCoordinator? refreshCoordinator = null;
         var securityGate = new McpSecurityGate(
             tokenSha256,
             _options.MaxRequestBodyBytes,
@@ -201,7 +216,9 @@ public sealed class McpHost : IAsyncDisposable
             rateLimiter,
             concurrencyGate,
             policy,
-            _options.RequestLog);
+            _options.RequestLog,
+            journal,
+            auditSessionId);
 
         WebApplication? app = null;
         try
@@ -240,9 +257,30 @@ public sealed class McpHost : IAsyncDisposable
             });
 
             builder.Services.AddRouting();
+            builder.Services.AddSingleton<IHttpContextAccessor>(httpContextAccessor);
             builder.Services.AddSingleton(registry);
 
-            var tools = new DiagSpanMcpTools(registry);
+            DiagSpanMcpTools? toolsRef = null;
+            refreshCoordinator = new McpRefreshCoordinator(
+                registry,
+                _options.Refresh,
+                journal,
+                _timeProvider,
+                auditSessionId,
+                authIdentity,
+                (reqId, devId) => toolsRef?.TrackIssuedRequest(reqId, devId));
+
+            var tools = new DiagSpanMcpTools(
+                registry,
+                _options,
+                _timeProvider,
+                httpContextAccessor,
+                auditSessionId,
+                runStartedAtUtc,
+                cursorCodec,
+                refreshCoordinator,
+                hostShutdownCts.Token);
+            toolsRef = tools;
 
             builder.Services
                 .AddMcpServer(serverOptions =>
@@ -302,10 +340,10 @@ public sealed class McpHost : IAsyncDisposable
                         catch
                         {
                             McpRequestObservationContext.MarkToolError();
-                            var message = DiagSpanToolErrorContext.TryTake(out var kind)
-                                ? McpToolErrorMessages.FromKind(kind)
-                                : McpToolErrorMessages.InvalidToolRequest;
-                            return CreateSafeToolErrorResult(message);
+                            var kind = DiagSpanToolErrorContext.TryTake(out var recorded)
+                                ? recorded
+                                : DiagSpanToolErrorKind.InvalidToolRequest;
+                            return CreateSafeToolErrorResult(kind);
                         }
                         finally
                         {
@@ -319,7 +357,18 @@ public sealed class McpHost : IAsyncDisposable
             app.UseRouting();
             app.MapMcp("/mcp");
 
-            return new RunningHostState(app, registry, securityGate, policy, rateLimiter, concurrencyGate, token, tokenSha256);
+            return new RunningHostState(
+                app,
+                registry,
+                securityGate,
+                policy,
+                rateLimiter,
+                concurrencyGate,
+                refreshCoordinator,
+                cursorCodec,
+                hostShutdownCts,
+                token,
+                tokenSha256);
         }
         catch
         {
@@ -335,6 +384,9 @@ public sealed class McpHost : IAsyncDisposable
                 }
             }
 
+            refreshCoordinator?.Dispose();
+            cursorCodec.Dispose();
+            hostShutdownCts.Dispose();
             rateLimiter.Dispose();
             concurrencyGate.Dispose();
             CryptographicOperations.ZeroMemory(tokenSha256);
@@ -369,15 +421,18 @@ public sealed class McpHost : IAsyncDisposable
             return result;
         }
 
-        var message = DiagSpanToolErrorContext.TryTake(out var kind)
-            ? McpToolErrorMessages.FromKind(kind)
-            : McpToolErrorMessages.InvalidToolRequest;
+        var kind = DiagSpanToolErrorContext.TryTake(out var recorded)
+            ? recorded
+            : DiagSpanToolErrorKind.InvalidToolRequest;
 
-        return CreateSafeToolErrorResult(message);
+        return CreateSafeToolErrorResult(kind);
     }
 
-    private static CallToolResult CreateSafeToolErrorResult(string constantSafeMessage)
+    private static CallToolResult CreateSafeToolErrorResult(DiagSpanToolErrorKind kind)
     {
+        var constantSafeMessage = McpToolErrorMessages.FromKind(kind);
+        var safeErrorCode = McpToolErrorMessages.CodeFromKind(kind);
+
         return new CallToolResult
         {
             IsError = true,
@@ -385,6 +440,9 @@ public sealed class McpHost : IAsyncDisposable
             [
                 new TextContentBlock { Text = constantSafeMessage },
             ],
+            StructuredContent = JsonSerializer.SerializeToElement(
+                new McpToolErrorPayload(safeErrorCode, constantSafeMessage),
+                McpJsonSerializerDefaults.Options),
         };
     }
 
@@ -431,6 +489,17 @@ public sealed class McpHost : IAsyncDisposable
 
     private static async Task CleanupStateAsync(RunningHostState state, CancellationToken cancellationToken = default)
     {
+        try
+        {
+            state.HostShutdownCts.Cancel();
+        }
+        catch
+        {
+            // Best-effort shutdown cancellation.
+        }
+
+        state.RefreshCoordinator.Dispose();
+        state.CursorCodec.Dispose();
         state.Registry.Clear();
         CryptographicOperations.ZeroMemory(state.TokenSha256);
 
@@ -452,6 +521,7 @@ public sealed class McpHost : IAsyncDisposable
             // Ignore dispose errors during cleanup/teardown.
         }
 
+        state.HostShutdownCts.Dispose();
         state.RateLimiter.Dispose();
         state.ConcurrencyGate.Dispose();
     }
@@ -465,6 +535,9 @@ public sealed class McpHost : IAsyncDisposable
             McpNetworkPolicy policy,
             RateLimiter rateLimiter,
             SemaphoreSlim concurrencyGate,
+            McpRefreshCoordinator refreshCoordinator,
+            McpCursorCodec cursorCodec,
+            CancellationTokenSource hostShutdownCts,
             string token,
             byte[] tokenSha256)
         {
@@ -474,6 +547,9 @@ public sealed class McpHost : IAsyncDisposable
             Policy = policy;
             RateLimiter = rateLimiter;
             ConcurrencyGate = concurrencyGate;
+            RefreshCoordinator = refreshCoordinator;
+            CursorCodec = cursorCodec;
+            HostShutdownCts = hostShutdownCts;
             Token = token;
             TokenSha256 = tokenSha256;
         }
@@ -484,6 +560,9 @@ public sealed class McpHost : IAsyncDisposable
         public McpNetworkPolicy Policy { get; }
         public RateLimiter RateLimiter { get; }
         public SemaphoreSlim ConcurrencyGate { get; }
+        public McpRefreshCoordinator RefreshCoordinator { get; }
+        public McpCursorCodec CursorCodec { get; }
+        public CancellationTokenSource HostShutdownCts { get; }
         public string Token { get; }
         public byte[] TokenSha256 { get; }
         public int Port { get; private set; }

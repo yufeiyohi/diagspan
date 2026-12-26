@@ -8,7 +8,7 @@ internal static class McpEndpointValidator
 {
     private const string RequiredPath = "/mcp";
 
-    public static bool TryValidateAndCanonicalize(string? endpoint, out Uri? canonicalUri, out string canonicalUrl)
+    public static bool TryValidateAndCanonicalize(string? endpoint, out Uri? canonicalUri, out string canonicalUrl, bool allowLanHttp = false)
     {
         canonicalUri = null;
         canonicalUrl = string.Empty;
@@ -54,7 +54,7 @@ internal static class McpEndpointValidator
         // - http: loopback only (127.x.y.z, [::1], localhost)
         // - https: loopback IP or explicit RFC1918 IPv4 literal only
         var allowed = uri.Scheme == Uri.UriSchemeHttp
-            ? (isLoopbackIp || isLocalhost)
+            ? (isLoopbackIp || isLocalhost || (allowLanHttp && isRfc1918Ip))
             : (isLoopbackIp || isRfc1918Ip);
 
         if (!allowed)

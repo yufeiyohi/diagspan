@@ -33,6 +33,7 @@ public partial class MainWindow : Window
     private readonly DeviceSelectionGuard _selectionGuard = new();
     private readonly DeviceContextMenuCoordinator _contextMenuCoordinator = new();
     private readonly SemaphoreSlim _mcpLifecycleLock = new(1, 1);
+    private readonly SemaphoreSlim _auditJournalLock = new(1, 1);
     private readonly McpTokenStore _mcpTokenStore = new(ServerEnvironmentServices.GetAppDataDirectory());
     private readonly DispatcherTimer _uiTimer = new() { Interval = TimeSpan.FromSeconds(1) };
     private readonly ObservableCollection<PendingApprovalItem> _pendingItems = new();
@@ -42,11 +43,14 @@ public partial class MainWindow : Window
     private ServerStoragePaths? _storagePaths;
     private SqliteTrustedDeviceStore? _trustedDeviceStore;
     private ServerPreferences _preferences = new();
+    private AuditJournalSettings _auditSettings = new();
+    private RequestJournal? _requestJournal;
     private X509Certificate2? _serverIdentityCert;
     private DiagSpanTlsServer? _server;
     private ActiveMcpRun? _activeMcpRun;
     private CancellationTokenSource? _activeSelfTestCts;
     private McpSettingsWindow? _openMcpSettingsWindow;
+    private RequestAuditWindow? _openAuditWindow;
     private McpSettingsWindow.McpDialogDraftState _mcpDraftState = new();
     private bool _isInitializing = true;
     private bool _isTransitioningService;
@@ -84,6 +88,7 @@ public partial class MainWindow : Window
         }
 
         InitializeServerIdentity();
+        InitializeRequestJournal();
         _mcpDraftState.UsePersistentToken = SafeHasSavedMcpPersistentToken();
         PopulateOptionCombos();
         PopulateBindAddresses();
@@ -105,6 +110,7 @@ public partial class MainWindow : Window
         StartStopButton.IsEnabled = false;
         StorageSettingsButton.IsEnabled = false;
         McpSettingsButton.IsEnabled = false;
+        RequestAuditButton.IsEnabled = false;
         Closing += OnWindowClosing;
         _isInitializing = false;
         Loaded += (_, _) =>
@@ -226,6 +232,11 @@ public partial class MainWindow : Window
 
     private void InitializeServerIdentity()
     {
+        InitializeServerIdentityCore();
+    }
+
+    private void InitializeServerIdentityCore()
+    {
         try
         {
             _serverIdentityCert = ServerEnvironmentServices.LoadOrCreateServerIdentityCertificate();
@@ -238,6 +249,154 @@ public partial class MainWindow : Window
             ServerFingerprintTextBox.Text = string.Empty;
             SetLastError(GetStr("ErrorIdentityInitFailed"));
         }
+    }
+
+    private void InitializeRequestJournal()
+    {
+        _auditSettings = AuditJournalSettingsStore.Load();
+        try
+        {
+            var effectiveDir = ServerEnvironmentServices.EnsureRestrictedAuditDirectory(_auditSettings.ResolveEffectiveDirectory());
+            _requestJournal = new RequestJournal(effectiveDir, _auditSettings.RetentionDays, _auditSettings.MaxBytes);
+        }
+        catch
+        {
+            try
+            {
+                var fallbackDir = ServerEnvironmentServices.EnsureRestrictedAuditDirectory(null);
+                _auditSettings = _auditSettings with { CustomDirectory = null };
+                _requestJournal = new RequestJournal(fallbackDir, _auditSettings.RetentionDays, _auditSettings.MaxBytes);
+            }
+            catch
+            {
+                _requestJournal = new RequestJournal(null, _auditSettings.RetentionDays, _auditSettings.MaxBytes);
+            }
+
+            SetLastError(GetStr("ErrorAuditInitFallback"));
+        }
+    }
+
+    private bool CanModifyAuditConfig()
+        => (_server is null || !_server.IsRunning)
+            && !IsMcpRunning()
+            && !_isTransitioningService
+            && !_isShuttingDown
+            && !_isMigratingStorage
+            && !_storageMigrationCompleted;
+
+    private async Task<(bool Succeeded, string? SafeErrorMessage)> ApplyAuditJournalSettingsAsync(AuditJournalSettings newSettings)
+    {
+        await _auditJournalLock.WaitAsync();
+        try
+        {
+            if (!CanModifyAuditConfig())
+            {
+                return (false, GetStr("AuditConfigRequiresStopHint"));
+            }
+
+            RequestJournal newJournal;
+            try
+            {
+                newJournal = await Task.Run(() =>
+                {
+                    var effectiveDir = ServerEnvironmentServices.EnsureRestrictedAuditDirectory(newSettings.ResolveEffectiveDirectory());
+                    AuditJournalSettingsStore.Save(newSettings);
+                    return new RequestJournal(effectiveDir, newSettings.RetentionDays, newSettings.MaxBytes);
+                });
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return (false, GetStr("ErrorStorageNetworkPath"));
+            }
+            catch (IOException)
+            {
+                return (false, GetStr("ErrorStorageReparsePoint"));
+            }
+            catch
+            {
+                return (false, GetStr("ErrorAuditConfigSaveFailed"));
+            }
+
+            var previous = Interlocked.Exchange(ref _requestJournal, newJournal);
+            _auditSettings = newSettings;
+
+            if (previous is not null)
+            {
+                try
+                {
+                    await previous.DisposeAsync();
+                }
+                catch
+                {
+                }
+            }
+
+            return (true, null);
+        }
+        finally
+        {
+            _auditJournalLock.Release();
+        }
+    }
+
+    private async Task DisposeRequestJournalAsync()
+    {
+        await _auditJournalLock.WaitAsync();
+        try
+        {
+            var journal = Interlocked.Exchange(ref _requestJournal, null);
+            if (journal is not null)
+            {
+                try
+                {
+                    await journal.DisposeAsync();
+                }
+                catch
+                {
+                }
+            }
+        }
+        finally
+        {
+            _auditJournalLock.Release();
+        }
+    }
+
+    private void OnRequestAuditClick(object sender, RoutedEventArgs e)
+    {
+        if (_isShuttingDown || _isMigratingStorage || _storageMigrationCompleted)
+        {
+            return;
+        }
+
+        if (_openAuditWindow is not null)
+        {
+            if (_openAuditWindow.WindowState == WindowState.Minimized)
+            {
+                _openAuditWindow.WindowState = WindowState.Normal;
+            }
+
+            _openAuditWindow.Activate();
+            return;
+        }
+
+        var auditWindow = new RequestAuditWindow(
+            owner: this,
+            getJournal: () => Volatile.Read(ref _requestJournal),
+            getSettings: () => _auditSettings,
+            canModifyConfig: CanModifyAuditConfig,
+            applySettingsAsync: ApplyAuditJournalSettingsAsync);
+
+        auditWindow.Closed += (_, _) =>
+        {
+            if (ReferenceEquals(_openAuditWindow, auditWindow))
+            {
+                _openAuditWindow = null;
+            }
+        };
+
+        _openAuditWindow = auditWindow;
+        auditWindow.Show();
     }
 
     private void PopulateOptionCombos()
@@ -298,6 +457,7 @@ public partial class MainWindow : Window
         UpdateServiceUiState();
         RefreshPendingApprovals();
         RefreshDeviceListAndDetails();
+        _openAuditWindow?.NotifyPreferencesChanged();
     }
 
     private void OnCopyServerFingerprintClick(object sender, RoutedEventArgs e)
@@ -391,6 +551,7 @@ public partial class MainWindow : Window
                 Port = port,
                 ServerCertificate = _serverIdentityCert,
                 TrustedDeviceStore = _trustedDeviceStore,
+                Journal = Volatile.Read(ref _requestJournal),
             });
 
             server.SessionsChanged += OnServerSessionsChanged;
@@ -620,7 +781,10 @@ public partial class MainWindow : Window
                 accessToken: run.Host.Token,
                 grantedSessionIds: run.Grant.GrantedSessionIds,
                 deviceIdBySessionId: run.Host.GetActiveDeviceIdMap(),
-                requestLogSnapshot: run.RequestLog.Snapshot());
+                requestLogSnapshot: run.RequestLog.Snapshot(),
+                allowedScopes: run.AllowedScopes,
+                allowAudit: run.AllowAudit,
+                allowAuditDetail: run.AllowAuditDetail);
         }
         catch
         {
@@ -660,9 +824,10 @@ public partial class MainWindow : Window
             }
 
             IPAddress listenAddress;
-            IPAddress? allowedRemoteAddress = null;
+            string? allowedPeerIpv4Text = null;
             string? certThumbprint = null;
-            var isRemoteMode = startRequest.Mode == McpListenMode.LanRemoteHttps;
+            var useLanHttp = startRequest.Mode == McpListenMode.LanRemoteHttp;
+            var isRemoteMode = useLanHttp || startRequest.Mode == McpListenMode.LanRemoteHttps;
 
             switch (startRequest.Mode)
             {
@@ -672,6 +837,7 @@ public partial class MainWindow : Window
                 case McpListenMode.LoopbackIPv6:
                     listenAddress = IPAddress.IPv6Loopback;
                     break;
+                case McpListenMode.LanRemoteHttp:
                 case McpListenMode.LanRemoteHttps:
                     if (!McpNetworkAndCertServices.TryParseStrictRfc1918IPv4(startRequest.LanListenIpText, out var parsedLanIp)
                         || !McpNetworkAndCertServices.IsAssignedLocalRfc1918IPv4(parsedLanIp))
@@ -679,25 +845,27 @@ public partial class MainWindow : Window
                         return new McpSettingsWindow.McpDialogStartOutcome(false, GetStr("ErrorMcpLanIpRequired"));
                     }
 
-                    if (!McpNetworkAndCertServices.TryParseStrictRfc1918IPv4(startRequest.AllowedRemoteIpText, out var parsedClientIp))
-                    {
-                        return new McpSettingsWindow.McpDialogStartOutcome(false, GetStr("ErrorMcpAllowedClientIpInvalid"));
-                    }
-
-                    if (parsedClientIp!.Equals(parsedLanIp!))
+                    var normalizedAllowlist = startRequest.AllowedRemoteIpText?.Trim();
+                    if (McpNetworkAndCertServices.TryParseStrictRfc1918IPv4(normalizedAllowlist, out var parsedSingleClientIp)
+                        && parsedSingleClientIp!.Equals(parsedLanIp!))
                     {
                         return new McpSettingsWindow.McpDialogStartOutcome(false, GetStr("ErrorMcpAllowedClientEqualsListenIp"));
                     }
 
-                    if (!McpNetworkAndCertServices.TryAcquireValidHttpsCertificate(startRequest.CertThumbprint, parsedLanIp, out acquiredCert)
-                        || acquiredCert is null)
+                    if (!PeerAllowlist.IsValid(normalizedAllowlist, parsedLanIp!))
+                    {
+                        return new McpSettingsWindow.McpDialogStartOutcome(false, GetStr("ErrorMcpAllowedClientIpInvalid"));
+                    }
+
+                    if (!useLanHttp && (!McpNetworkAndCertServices.TryAcquireValidHttpsCertificate(startRequest.CertThumbprint, parsedLanIp, out acquiredCert)
+                        || acquiredCert is null))
                     {
                         return new McpSettingsWindow.McpDialogStartOutcome(false, GetStr("ErrorMcpCertInvalid"));
                     }
 
                     listenAddress = parsedLanIp!;
-                    allowedRemoteAddress = parsedClientIp!;
-                    certThumbprint = acquiredCert.Thumbprint;
+                    allowedPeerIpv4Text = normalizedAllowlist;
+                    certThumbprint = acquiredCert?.Thumbprint;
                     break;
                 default:
                     return new McpSettingsWindow.McpDialogStartOutcome(false, GetStr("ErrorMcpStartFailed"));
@@ -724,7 +892,7 @@ public partial class MainWindow : Window
 
             // Create a fresh, independent grant per MCP run. Cross-machine mode strictly requires RemoteMcpConsent.
             var sessionManager = activeServer.SessionManager;
-            var runGrant = new McpSessionGrant(requireRemoteConsent: isRemoteMode);
+            var runGrant = new McpSessionGrant(requireRemoteConsent: isRemoteMode, requireHttpConsent: useLanHttp);
             var activation = runGrant.Activate(startRequest.SelectedSessionIds, sessionManager.GetVisibleSessions());
             if (!activation.Succeeded)
             {
@@ -742,15 +910,52 @@ public partial class MainWindow : Window
                 ? () => persistentToken
                 : null;
 
+            var journal = Volatile.Read(ref _requestJournal);
             var hostOptions = new McpHostOptions
             {
                 Port = validatedPort,
                 ListenAddress = listenAddress,
-                AllowedRemoteAddress = allowedRemoteAddress,
+                AllowedRemoteAddress = null,
+                AllowedPeerIpv4 = isRemoteMode ? allowedPeerIpv4Text : null,
+                AllowLanHttp = useLanHttp,
                 ServerCertificate = acquiredCert,
                 PersistentTokenProvider = persistentTokenProvider,
                 RequestLog = requestLog,
                 ServerVersion = AppVersionReader.GetDisplayVersion(Assembly.GetExecutingAssembly()),
+                AllowedScopes = startRequest.AllowedScopes,
+                AllowAudit = startRequest.AllowAudit,
+                AllowAuditDetail = startRequest.AllowAuditDetail,
+                Journal = journal,
+                Refresh = (sessionId, generation, requestId, ct) =>
+                {
+                    if (!ReferenceEquals(_server, activeServer) || !activeServer.IsRunning)
+                    {
+                        return Task.FromResult(false);
+                    }
+
+                    var authorized = runGrant.TryGetAuthorizedSession(sessionId, sessionManager);
+                    if (authorized is null || authorized.ConnectionGeneration != generation)
+                    {
+                        return Task.FromResult(false);
+                    }
+
+                    return activeServer.RefreshForMcpAsync(sessionId, generation, requestId, ct);
+                },
+                Check = (sessionId, generation, requestId, targets, methods, ct) =>
+                {
+                    if (!ReferenceEquals(_server, activeServer) || !activeServer.IsRunning)
+                    {
+                        return Task.FromResult<ProbeResult[]?>(null);
+                    }
+
+                    var authorized = runGrant.TryGetAuthorizedSession(sessionId, sessionManager);
+                    if (authorized is null || authorized.ConnectionGeneration != generation)
+                    {
+                        return Task.FromResult<ProbeResult[]?>(null);
+                    }
+
+                    return activeServer.CheckForMcpAsync(sessionId, generation, requestId, targets, methods, ct);
+                },
             };
 
             var host = new McpHost(
@@ -815,9 +1020,12 @@ public partial class MainWindow : Window
                 serverCertificate: runCert,
                 mode: startRequest.Mode,
                 listenAddressText: listenAddress.ToString(),
-                allowedRemoteAddressText: allowedRemoteAddress?.ToString(),
+                allowedRemoteAddressText: allowedPeerIpv4Text,
                 certThumbprint: certThumbprint,
-                usedPersistentToken: startRequest.UsePersistentToken);
+                usedPersistentToken: startRequest.UsePersistentToken,
+                allowedScopes: startRequest.AllowedScopes,
+                allowAudit: startRequest.AllowAudit,
+                allowAuditDetail: startRequest.AllowAuditDetail);
 
             Volatile.Write(ref _activeMcpRun, activeRun);
             _mcpDraftState.Port = host.Port > 0 ? host.Port : validatedPort;
@@ -826,7 +1034,7 @@ public partial class MainWindow : Window
             if (isRemoteMode)
             {
                 _mcpDraftState.SelectedLanListenIp = listenAddress.ToString();
-                _mcpDraftState.AllowedRemoteIpText = allowedRemoteAddress?.ToString() ?? string.Empty;
+                _mcpDraftState.AllowedRemoteIpText = allowedPeerIpv4Text ?? string.Empty;
                 _mcpDraftState.SelectedCertThumbprint = certThumbprint;
             }
 
@@ -875,7 +1083,7 @@ public partial class MainWindow : Window
                 return null;
             }
 
-            return await McpSelfTest.RunAsync(run.Host.Endpoint!, run.Host.Token!, runCts.Token);
+            return await McpSelfTest.RunAsync(run.Host.Endpoint!, run.Host.Token!, runCts.Token, run.Mode == McpListenMode.LanRemoteHttp);
         }
         finally
         {
@@ -2185,9 +2393,7 @@ public partial class MainWindow : Window
         DetailComputerName.Text = ov is not null ? FormatField(ov.ComputerName) : device.ComputerName;
         DetailClientKeyId.Text = SpkiFingerprint.FormatForDisplay(device.ClientKeyId);
         DetailRemoteAddress.Text = device.LastIp;
-        DetailReadOnlyScope.Text = diag is not null
-            ? GetStr("ScopeBasicAndExtendedDiagnostics")
-            : GetStr("ScopeBasicOverview");
+        DetailReadOnlyScope.Text = FormatDeviceScopeSummary(ov);
         DetailWindowsVersion.Text = ov is not null ? FormatField(ov.WindowsVersion) : GetStr("FieldUnavailablePrefix");
         DetailWindowsBuild.Text = ov is not null ? FormatField(ov.WindowsBuild) : GetStr("FieldUnavailablePrefix");
         DetailOsArchitecture.Text = ov is not null ? FormatField(ov.OsArchitecture) : GetStr("FieldUnavailablePrefix");
@@ -2207,6 +2413,56 @@ public partial class MainWindow : Window
         DetailDiagSystemDrive.Text = FormatDiagSystemDriveSummary(ov);
         DetailDiagSystemEvents.Text = FormatDiagEventSummary(ov, diag?.SystemEvents);
         DetailDiagApplicationEvents.Text = FormatDiagEventSummary(ov, diag?.ApplicationEvents);
+    }
+
+    private string FormatDeviceScopeSummary(SystemOverview? overview)
+    {
+        if (overview?.Diagnostics is null)
+        {
+            return GetStr("ScopeBasicOverview");
+        }
+
+        var baseText = GetStr("ScopeBasicAndExtendedDiagnostics");
+        var scopes = overview.Details?.Scopes ?? DiagnosticScopes.None;
+        if (scopes == DiagnosticScopes.None)
+        {
+            return baseText;
+        }
+
+        var tags = new List<string>(8);
+        if ((scopes & DiagnosticScopes.Identity) != 0)
+        {
+            tags.Add(GetStr("ScopeTagIdentity"));
+        }
+
+        if ((scopes & DiagnosticScopes.Events) != 0)
+        {
+            tags.Add(GetStr("ScopeTagEvents"));
+        }
+
+        if ((scopes & DiagnosticScopes.Network) != 0)
+        {
+            tags.Add(GetStr("ScopeTagNetwork"));
+        }
+
+        if ((scopes & DiagnosticScopes.SystemInfo) != 0)
+        {
+            tags.Add(GetStr("ScopeTagSystemInfo"));
+        }
+
+        if (scopes.HasFlag(DiagnosticScopes.SecurityEvents)) tags.Add(GetStr("ScopeTagSecurityEvents"));
+        if (scopes.HasFlag(DiagnosticScopes.ProcessArguments)) tags.Add(GetStr("ScopeTagProcessArguments"));
+        if ((scopes & DiagnosticScopes.Refresh) != 0)
+        {
+            tags.Add(GetStr("ScopeTagRefresh"));
+        }
+
+        if ((scopes & DiagnosticScopes.Connectivity) != 0)
+        {
+            tags.Add(GetStr("ScopeTagConnectivity"));
+        }
+
+        return tags.Count > 0 ? $"{baseText} [{string.Join(" · ", tags)}]" : baseText;
     }
 
     private string FormatDiagCpuSummary(SystemOverview? overview)
@@ -2462,10 +2718,15 @@ public partial class MainWindow : Window
             && !_isMigratingStorage
             && !_storageMigrationCompleted;
         McpSettingsButton.IsEnabled = canOpenMcp;
+        RequestAuditButton.IsEnabled = !_isShuttingDown
+            && !_isMigratingStorage
+            && !_storageMigrationCompleted
+            && _trustedDeviceStore is not null;
 
         var mcpRunning = IsMcpRunning();
         McpStatusText.Text = mcpRunning ? GetStr("McpStatusRunning") : GetStr("McpStatusStopped");
         McpStatusBadge.Background = GetBrush(mcpRunning ? "StatusOnlineBrush" : "StatusNeutralBrush");
+        _openAuditWindow?.NotifyServerStateChanged();
     }
 
     private void SetCurrentAction(string text) => CurrentActionTextBlock.Text = text;
@@ -2495,11 +2756,26 @@ public partial class MainWindow : Window
 
         try
         {
+            var auditWindow = _openAuditWindow;
+            _openAuditWindow = null;
+            if (auditWindow is not null)
+            {
+                try
+                {
+                    auditWindow.Close();
+                }
+                catch
+                {
+                }
+            }
+
             await StopMcpAsync();
             if (_server is not null)
             {
                 await StopServerAsync();
             }
+
+            await DisposeRequestJournalAsync();
         }
         finally
         {
@@ -2559,7 +2835,10 @@ public partial class MainWindow : Window
             string listenAddressText,
             string? allowedRemoteAddressText,
             string? certThumbprint,
-            bool usedPersistentToken)
+            bool usedPersistentToken,
+            DiagnosticScopes allowedScopes,
+            bool allowAudit,
+            bool allowAuditDetail)
         {
             Grant = grant;
             Host = host;
@@ -2570,6 +2849,9 @@ public partial class MainWindow : Window
             AllowedRemoteAddressText = allowedRemoteAddressText;
             CertThumbprint = certThumbprint;
             UsedPersistentToken = usedPersistentToken;
+            AllowedScopes = allowedScopes;
+            AllowAudit = allowAudit;
+            AllowAuditDetail = allowAuditDetail;
         }
 
         public McpSessionGrant Grant { get; }
@@ -2581,6 +2863,9 @@ public partial class MainWindow : Window
         public string? AllowedRemoteAddressText { get; }
         public string? CertThumbprint { get; }
         public bool UsedPersistentToken { get; }
+        public DiagnosticScopes AllowedScopes { get; }
+        public bool AllowAudit { get; }
+        public bool AllowAuditDetail { get; }
 
         public override string ToString() => nameof(ActiveMcpRun);
     }

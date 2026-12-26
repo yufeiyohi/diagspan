@@ -451,7 +451,7 @@ public sealed class McpUtilityTests
 
             if (method == "tools/list")
             {
-                var payload = """{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"list_devices","inputSchema":{"type":"object"}},{"name":"get_overview","inputSchema":{"type":"object"}}]}}""";
+                var payload = """{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"list_devices","inputSchema":{"type":"object"}},{"name":"get_overview","inputSchema":{"type":"object"}},{"name":"get_network_diagnostics","inputSchema":{"type":"object"}},{"name":"get_system_diagnostics","inputSchema":{"type":"object"}},{"name":"get_events","inputSchema":{"type":"object"}},{"name":"refresh_snapshot","inputSchema":{"type":"object"}},{"name":"get_refresh_status","inputSchema":{"type":"object"}},{"name":"run_connectivity_test","inputSchema":{"type":"object"}},{"name":"get_request_logs","inputSchema":{"type":"object"}},{"name":"get_request_detail","inputSchema":{"type":"object"}}]}}""";
                 await WriteJsonOrSseAsync(context.Response, payload, useSse);
                 return;
             }
@@ -601,9 +601,12 @@ public sealed class McpUtilityTests
 
     [Theory]
     [InlineData("""{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"list_devices"}]}}""")]
+    [InlineData("""{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"list_devices"},{"name":"get_overview"}]}}""")]
     [InlineData("""{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"list_devices"},{"name":"get_overview"},{"name":"run_command"}]}}""")]
     [InlineData("""{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"list_devices"},{"name":"list_devices"}]}}""")]
     [InlineData("""{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"list_devices"},{"name":"wrong_tool"}]}}""")]
+    [InlineData("""{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"list_devices"},{"name":"get_overview"},{"name":"get_network_diagnostics"},{"name":"get_system_diagnostics"},{"name":"get_events"},{"name":"refresh_snapshot"},{"name":"get_refresh_status"},{"name":"run_connectivity_test"},{"name":"get_request_logs"},{"name":"get_request_detail"},{"name":"run_command"}]}}""")]
+    [InlineData("""{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"list_devices"},{"name":"get_overview"},{"name":"get_network_diagnostics"},{"name":"get_system_diagnostics"},{"name":"get_events"},{"name":"refresh_snapshot"},{"name":"get_refresh_status"},{"name":"run_connectivity_test"},{"name":"get_request_logs"},{"name":"list_devices"}]}}""")]
     public async Task SelfTest_SyntheticLoopback_RejectsNonMatchingBuiltInToolSet(string toolsListPayload)
     {
         const string token = "TEST_TOKEN_TOOLS_CHECK";
@@ -806,7 +809,7 @@ public sealed class McpUtilityTests
             {
                 await WriteJsonOrSseAsync(
                     context.Response,
-                    """{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"get_overview"},{"name":"list_devices"}]}}""",
+                    """{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"get_overview"},{"name":"list_devices"},{"name":"get_network_diagnostics"},{"name":"get_system_diagnostics"},{"name":"get_events"},{"name":"refresh_snapshot"},{"name":"get_refresh_status"},{"name":"run_connectivity_test"},{"name":"get_request_logs"},{"name":"get_request_detail"}]}}""",
                     useSse: true);
             }
         });

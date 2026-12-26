@@ -14,8 +14,8 @@ internal sealed partial class OpaqueDeviceSessionRegistry
     private readonly TimeProvider _timeProvider;
     private readonly object _sync = new();
 
-    // Active mappings valid for the current host run only.
-    private readonly Dictionary<string, string> _sessionIdToDeviceId = new(StringComparer.Ordinal);
+    // Active mappings valid for the current host run and exact connection generation only.
+    private readonly Dictionary<string, ActiveSessionMapping> _sessionIdToMapping = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _deviceIdToSessionId = new(StringComparer.Ordinal);
 
     // Every opaque ID issued during this run so collisions or re-use are impossible.
@@ -39,9 +39,10 @@ internal sealed partial class OpaqueDeviceSessionRegistry
             ReconcileLocked(liveEligible);
             foreach (var (sessionId, snapshot) in liveEligible)
             {
-                if (_sessionIdToDeviceId.TryGetValue(sessionId, out var deviceId))
+                if (_sessionIdToMapping.TryGetValue(sessionId, out var mapping)
+                    && mapping.ConnectionGeneration == snapshot.ConnectionGeneration)
                 {
-                    results.Add((deviceId, snapshot));
+                    results.Add((mapping.DeviceId, snapshot));
                 }
             }
         }
@@ -74,6 +75,13 @@ internal sealed partial class OpaqueDeviceSessionRegistry
                 return false;
             }
 
+            if (!_sessionIdToMapping.TryGetValue(sessionId, out var mapping)
+                || mapping.ConnectionGeneration != eligibleSnapshot.ConnectionGeneration
+                || !string.Equals(mapping.DeviceId, deviceId, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
             snapshot = eligibleSnapshot;
             return true;
         }
@@ -93,9 +101,9 @@ internal sealed partial class OpaqueDeviceSessionRegistry
         lock (_sync)
         {
             ReconcileLocked(liveEligible);
-            if (_sessionIdToDeviceId.TryGetValue(normalizedSessionId, out var existing))
+            if (_sessionIdToMapping.TryGetValue(normalizedSessionId, out var existing))
             {
-                deviceId = existing;
+                deviceId = existing.DeviceId;
                 return true;
             }
 
@@ -133,7 +141,13 @@ internal sealed partial class OpaqueDeviceSessionRegistry
         lock (_sync)
         {
             ReconcileLocked(liveEligible);
-            return new Dictionary<string, string>(_sessionIdToDeviceId, StringComparer.Ordinal);
+            var map = new Dictionary<string, string>(_sessionIdToMapping.Count, StringComparer.Ordinal);
+            foreach (var (sessionId, mapping) in _sessionIdToMapping)
+            {
+                map[sessionId] = mapping.DeviceId;
+            }
+
+            return map;
         }
     }
 
@@ -141,7 +155,7 @@ internal sealed partial class OpaqueDeviceSessionRegistry
     {
         lock (_sync)
         {
-            _sessionIdToDeviceId.Clear();
+            _sessionIdToMapping.Clear();
             _deviceIdToSessionId.Clear();
         }
     }
@@ -223,11 +237,13 @@ internal sealed partial class OpaqueDeviceSessionRegistry
 
     private void ReconcileLocked(Dictionary<string, DeviceSessionSnapshot> liveEligible)
     {
-        // Permanently revoke mappings for any session that disconnected, expired, was revoked, or lost its snapshot.
+        // Permanently revoke mappings for any session that disconnected, expired, was revoked,
+        // lost its snapshot, or resumed under a new connection generation.
         List<string>? toRevoke = null;
-        foreach (var existingSessionId in _sessionIdToDeviceId.Keys)
+        foreach (var (existingSessionId, mapping) in _sessionIdToMapping)
         {
-            if (!liveEligible.ContainsKey(existingSessionId))
+            if (!liveEligible.TryGetValue(existingSessionId, out var liveSnapshot)
+                || liveSnapshot.ConnectionGeneration != mapping.ConnectionGeneration)
             {
                 toRevoke ??= new List<string>();
                 toRevoke.Add(existingSessionId);
@@ -238,20 +254,20 @@ internal sealed partial class OpaqueDeviceSessionRegistry
         {
             foreach (var sessionId in toRevoke)
             {
-                if (_sessionIdToDeviceId.Remove(sessionId, out var revokedDeviceId))
+                if (_sessionIdToMapping.Remove(sessionId, out var revokedMapping))
                 {
-                    _deviceIdToSessionId.Remove(revokedDeviceId);
+                    _deviceIdToSessionId.Remove(revokedMapping.DeviceId);
                 }
             }
         }
 
-        // Assign a stable random opaque deviceId to any newly eligible session.
-        foreach (var sessionId in liveEligible.Keys)
+        // Assign a fresh random opaque deviceId to any newly eligible session or rotated generation.
+        foreach (var (sessionId, snapshot) in liveEligible)
         {
-            if (!_sessionIdToDeviceId.ContainsKey(sessionId))
+            if (!_sessionIdToMapping.ContainsKey(sessionId))
             {
                 var deviceId = GenerateUniqueDeviceIdLocked();
-                _sessionIdToDeviceId[sessionId] = deviceId;
+                _sessionIdToMapping[sessionId] = new ActiveSessionMapping(deviceId, snapshot.ConnectionGeneration);
                 _deviceIdToSessionId[deviceId] = sessionId;
             }
         }
@@ -276,6 +292,8 @@ internal sealed partial class OpaqueDeviceSessionRegistry
            && deviceId.Length <= 32
            && OpaqueDeviceIdRegex().IsMatch(deviceId);
 
-    [GeneratedRegex(@"^dev_[A-Za-z0-9_-]{22}$", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"\Adev_[A-Za-z0-9_-]{22}\z", RegexOptions.CultureInvariant)]
     private static partial Regex OpaqueDeviceIdRegex();
+
+    private readonly record struct ActiveSessionMapping(string DeviceId, long ConnectionGeneration);
 }

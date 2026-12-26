@@ -29,6 +29,9 @@ public static class ClientEnvironmentServices
     public static string GetPublicCertificateFilePath()
         => Path.Combine(GetAppDataDirectory(), "client-identity.cer");
 
+    public static string GetRequestJournalDirectory()
+        => Path.Combine(GetAppDataDirectory(), "journal");
+
     /// <summary>
     /// Loads or automatically creates the client's independent persistent self-signed mTLS identity
     /// backed by a Windows CurrentUser non-exportable CNG key. Never writes raw private keys to disk

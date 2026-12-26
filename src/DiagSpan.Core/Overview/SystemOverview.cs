@@ -52,6 +52,12 @@ public sealed record SystemOverview
 
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool RemoteMcpConsent { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool LanHttpConsent { get; init; }
+
+    [JsonIgnore]
+    public DiagnosticDetails? Details { get; init; }
 }
 
 public interface ISystemOverviewCollector
