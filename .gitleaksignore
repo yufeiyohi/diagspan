@@ -16,5 +16,15 @@
 4cf7208270f26c31c8ba5e0a26e4c80adac32be3:src/DiagSpan.Server/Resources/Strings.zh-CN.xaml:generic-api-key:200
 4cf7208270f26c31c8ba5e0a26e4c80adac32be3:src/DiagSpan.Server/Resources/Strings.zh-CN.xaml:generic-api-key:201
 
+# v0.2.0: verified WPF resource identifiers (McpLogReason403Hint)
+8414caa94ff17e3808c39394628e0dbdf537853b:src/DiagSpan.Server/Resources/Strings.en-US.xaml:generic-api-key:201
+8414caa94ff17e3808c39394628e0dbdf537853b:src/DiagSpan.Server/Resources/Strings.zh-CN.xaml:generic-api-key:201
+
+# v0.2.0: synthetic redaction samples and PC-BOUNDARY-401 test host
+8414caa94ff17e3808c39394628e0dbdf537853b:tests/DiagSpan.Core.Tests/DetailConsentTests.cs:jwt:402
+8414caa94ff17e3808c39394628e0dbdf537853b:tests/DiagSpan.Core.Tests/DetailConsentTests.cs:generic-api-key:403
+8414caa94ff17e3808c39394628e0dbdf537853b:tests/DiagSpan.Core.Tests/DetailConsentTests.cs:generic-api-key:456
+8414caa94ff17e3808c39394628e0dbdf537853b:tests/DiagSpan.Core.Tests/McpBoundaryRegressionTests.cs:generic-api-key:64
+
 # Verified Gitleaks false positive: repeated hexadecimal loopback fixture in unit test
 4cf7208270f26c31c8ba5e0a26e4c80adac32be3:tests/DiagSpan.Core.Tests/McpUtilityTests.cs:generic-api-key:406
