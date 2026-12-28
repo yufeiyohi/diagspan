@@ -154,6 +154,9 @@ public static class AuditActions
     public const string McpTokenRevoke = "mcp.token.revoke";
     public const string McpAdminTokenRevoke = "mcp.admin.token.revoke";
 
+    public const string SystemSettingsUpdate = "system_settings.update";
+    public const string SystemSettingsReset = "system_settings.reset";
+
     public const string McpToolPrefix = "mcp.tool.";
 
     private static readonly HashSet<string> FixedAllowlist = new(StringComparer.Ordinal)
@@ -185,6 +188,8 @@ public static class AuditActions
         McpTokenCreate,
         McpTokenRevoke,
         McpAdminTokenRevoke,
+        SystemSettingsUpdate,
+        SystemSettingsReset,
     };
 
     private static readonly HashSet<string> AllowedMcpToolNames = new(StringComparer.Ordinal)

@@ -3,6 +3,7 @@ import {
   type AdminAuditPageResponse,
   type AdminAuditQueryParams,
   type AdminHistoryOverviewResponse,
+  type AdminSystemSettingsResponse,
   type AuditLogRow,
   type AuditSource,
   type BugCheckDetailsDto,
@@ -55,11 +56,15 @@ import {
   type SessionWork,
   type SessionWorkUpdateRequest,
   type SystemDetailsDto,
+  type SystemDeviceSettingsDto,
+  type SystemLdapSettingsDto,
+  type SystemRuntimeSettingsDto,
   type TcpConnectionDetailDto,
   type TcpListenerDetailDto,
   type UpdateAdminHistoryUserRequest,
   type UpdateAdminMcpSettingsRequest,
   type UpdateAdminMcpUserRequest,
+  type UpdateAdminSystemSettingsRequest,
   type UserProfile,
   type UserRole,
   type WifiDetailsDto
@@ -1017,6 +1022,113 @@ function parseAdminAuditPageResponse(data: unknown): AdminAuditPageResponse {
   };
 }
 
+function parseSystemRuntimeSettings(data: unknown): SystemRuntimeSettingsDto {
+  if (!isRecord(data)) {
+    throw new ApiError('invalid_response', 200, 'Invalid system runtime settings payload');
+  }
+  if (
+    typeof data.sessionTimeoutMinutes !== 'number' ||
+    !Number.isFinite(data.sessionTimeoutMinutes) ||
+    typeof data.loginPermitLimit !== 'number' ||
+    !Number.isFinite(data.loginPermitLimit) ||
+    typeof data.loginWindowSeconds !== 'number' ||
+    !Number.isFinite(data.loginWindowSeconds) ||
+    typeof data.actionTimeoutSeconds !== 'number' ||
+    !Number.isFinite(data.actionTimeoutSeconds) ||
+    typeof data.actionCooldownMs !== 'number' ||
+    !Number.isFinite(data.actionCooldownMs)
+  ) {
+    throw new ApiError('invalid_response', 200, 'Malformed system runtime settings fields');
+  }
+  return {
+    sessionTimeoutMinutes: data.sessionTimeoutMinutes,
+    loginPermitLimit: data.loginPermitLimit,
+    loginWindowSeconds: data.loginWindowSeconds,
+    actionTimeoutSeconds: data.actionTimeoutSeconds,
+    actionCooldownMs: data.actionCooldownMs
+  };
+}
+
+function parseSystemDeviceSettings(data: unknown): SystemDeviceSettingsDto {
+  if (!isRecord(data)) {
+    throw new ApiError('invalid_response', 200, 'Invalid system device settings payload');
+  }
+  if (
+    typeof data.enabled !== 'boolean' ||
+    typeof data.approvalTimeoutSeconds !== 'number' ||
+    !Number.isFinite(data.approvalTimeoutSeconds) ||
+    typeof data.sessionLifetimeMinutes !== 'number' ||
+    !Number.isFinite(data.sessionLifetimeMinutes) ||
+    typeof data.disconnectGraceSeconds !== 'number' ||
+    !Number.isFinite(data.disconnectGraceSeconds)
+  ) {
+    throw new ApiError('invalid_response', 200, 'Malformed system device settings fields');
+  }
+  return {
+    enabled: data.enabled,
+    approvalTimeoutSeconds: data.approvalTimeoutSeconds,
+    sessionLifetimeMinutes: data.sessionLifetimeMinutes,
+    disconnectGraceSeconds: data.disconnectGraceSeconds
+  };
+}
+
+function parseSystemLdapSettings(data: unknown): SystemLdapSettingsDto {
+  if (!isRecord(data)) {
+    throw new ApiError('invalid_response', 200, 'Invalid system LDAP settings payload');
+  }
+  if (
+    typeof data.enabled !== 'boolean' ||
+    typeof data.serverUrl !== 'string' ||
+    typeof data.searchBaseDn !== 'string' ||
+    typeof data.bindDn !== 'string' ||
+    typeof data.userPrincipalDomain !== 'string' ||
+    typeof data.userFilterAttribute !== 'string' ||
+    typeof data.timeoutSeconds !== 'number' ||
+    !Number.isFinite(data.timeoutSeconds) ||
+    typeof data.hasBindPassword !== 'boolean'
+  ) {
+    throw new ApiError('invalid_response', 200, 'Malformed system LDAP settings fields');
+  }
+  return {
+    enabled: data.enabled,
+    serverUrl: data.serverUrl,
+    searchBaseDn: data.searchBaseDn,
+    bindDn: data.bindDn,
+    userPrincipalDomain: data.userPrincipalDomain,
+    userFilterAttribute: data.userFilterAttribute,
+    timeoutSeconds: data.timeoutSeconds,
+    adminGroups: parseStringArray(data.adminGroups, 'adminGroups'),
+    leadGroups: parseStringArray(data.leadGroups, 'leadGroups'),
+    engineerGroups: parseStringArray(data.engineerGroups, 'engineerGroups'),
+    viewerGroups: parseStringArray(data.viewerGroups, 'viewerGroups'),
+    hasBindPassword: data.hasBindPassword
+  };
+}
+
+function parseAdminSystemSettingsResponse(data: unknown): AdminSystemSettingsResponse {
+  if (!isRecord(data)) {
+    throw new ApiError('invalid_response', 200, 'Invalid admin system settings payload');
+  }
+  if (
+    typeof data.revision !== 'number' ||
+    !Number.isFinite(data.revision) ||
+    typeof data.canEditLdap !== 'boolean' ||
+    typeof data.deviceRunning !== 'boolean' ||
+    typeof data.deviceRestartRequired !== 'boolean'
+  ) {
+    throw new ApiError('invalid_response', 200, 'Malformed admin system settings fields');
+  }
+  return {
+    revision: data.revision,
+    canEditLdap: data.canEditLdap,
+    deviceRunning: data.deviceRunning,
+    deviceRestartRequired: data.deviceRestartRequired,
+    runtime: parseSystemRuntimeSettings(data.runtime),
+    device: parseSystemDeviceSettings(data.device),
+    ldap: parseSystemLdapSettings(data.ldap)
+  };
+}
+
 function classifyHttpError(status: number): ApiError {
   if (status === 400) {
     return new ApiError('bad_request', 400, 'Invalid request');
@@ -1712,6 +1824,87 @@ export function createApiClient(
         throw classifyHttpError(response.status);
       }
       return parseAdminAuditPageResponse(await parseJson(response));
+    },
+
+    async getAdminSystemSettings(): Promise<AdminSystemSettingsResponse> {
+      const response = await request('/api/admin/system-settings', { method: 'GET' });
+      if (response.status === 401) {
+        csrfToken = null;
+      }
+      if (!response.ok) {
+        throw classifyHttpError(response.status);
+      }
+      return parseAdminSystemSettingsResponse(await parseJson(response));
+    },
+
+    async updateAdminSystemSettings(
+      payload: UpdateAdminSystemSettingsRequest
+    ): Promise<AdminSystemSettingsResponse> {
+      let body: Record<string, unknown>;
+      if ('reset' in payload && payload.reset === true) {
+        body = { revision: payload.revision, reset: true };
+      } else {
+        const update = payload as Extract<
+          UpdateAdminSystemSettingsRequest,
+          { runtime?: unknown; device?: unknown; ldap?: unknown }
+        >;
+        body = { revision: update.revision };
+        if (update.runtime !== undefined) {
+          body.runtime = {
+            sessionTimeoutMinutes: update.runtime.sessionTimeoutMinutes,
+            loginPermitLimit: update.runtime.loginPermitLimit,
+            loginWindowSeconds: update.runtime.loginWindowSeconds,
+            actionTimeoutSeconds: update.runtime.actionTimeoutSeconds,
+            actionCooldownMs: update.runtime.actionCooldownMs
+          };
+        }
+        if (update.device !== undefined) {
+          body.device = {
+            enabled: update.device.enabled,
+            approvalTimeoutSeconds: update.device.approvalTimeoutSeconds,
+            sessionLifetimeMinutes: update.device.sessionLifetimeMinutes,
+            disconnectGraceSeconds: update.device.disconnectGraceSeconds
+          };
+        }
+        if (update.ldap !== undefined) {
+          const ldapBody: Record<string, unknown> = {
+            enabled: update.ldap.enabled,
+            serverUrl: update.ldap.serverUrl ?? '',
+            searchBaseDn: update.ldap.searchBaseDn ?? '',
+            bindDn: update.ldap.bindDn ?? '',
+            userPrincipalDomain: update.ldap.userPrincipalDomain ?? '',
+            userFilterAttribute: update.ldap.userFilterAttribute ?? '',
+            timeoutSeconds: update.ldap.timeoutSeconds,
+            adminGroups: update.ldap.adminGroups ?? [],
+            leadGroups: update.ldap.leadGroups ?? [],
+            engineerGroups: update.ldap.engineerGroups ?? [],
+            viewerGroups: update.ldap.viewerGroups ?? []
+          };
+          if (update.ldap.clearBindPassword === true) {
+            ldapBody.clearBindPassword = true;
+          } else if (
+            typeof update.ldap.bindPassword === 'string' &&
+            update.ldap.bindPassword.trim().length > 0
+          ) {
+            ldapBody.bindPassword = update.ldap.bindPassword;
+          }
+          body.ldap = ldapBody;
+        }
+      }
+
+      const response = await request('/api/admin/system-settings', {
+        method: 'PUT',
+        body,
+        includeDiagSpanHeader: true,
+        includeCsrfHeader: true
+      });
+      if (response.status === 401) {
+        csrfToken = null;
+      }
+      if (!response.ok) {
+        throw classifyHttpError(response.status);
+      }
+      return parseAdminSystemSettingsResponse(await parseJson(response));
     }
   };
 }

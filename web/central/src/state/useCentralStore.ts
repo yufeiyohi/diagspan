@@ -1,11 +1,12 @@
 import { computed, ref } from 'vue';
 import { resolveLayoutForAccount } from '../api/client';
 import type { MessageKey } from '../i18n/messages';
-import { getMcpTokenStatus } from '../utils/format';
+import { getMcpTokenStatus, isAdminRole } from '../utils/format';
 import {
   ApiError,
   type AdminAuditQueryParams,
   type AdminHistoryOverviewResponse,
+  type AdminSystemSettingsResponse,
   type AuditLogRow,
   type AuditSource,
   type ConnectivityCheckResult,
@@ -29,6 +30,7 @@ import {
   type UpdateAdminHistoryUserRequest,
   type UpdateAdminMcpSettingsRequest,
   type UpdateAdminMcpUserRequest,
+  type UpdateAdminSystemSettingsRequest,
   type UserProfile,
   type WorkspaceSection
 } from '../types/api';
@@ -151,6 +153,18 @@ function mapAdminAuditErrorKey(err: unknown): MessageKey {
   return 'adminAuditErrorLoad';
 }
 
+function mapAdminSystemSettingsErrorKey(err: unknown): MessageKey {
+  if (err instanceof ApiError) {
+    if (err.code === 'bad_request') return 'adminSettingsErrorInvalid';
+    if (err.code === 'forbidden') return 'adminSettingsErrorForbidden';
+    if (err.code === 'conflict') return 'adminSettingsErrorConflict';
+    if (err.code === 'offline') return 'dashboardErrorOffline';
+    if (err.code === 'network') return 'actionErrorNetwork';
+    if (err.code === 'invalid_response') return 'actionErrorInvalidResponse';
+  }
+  return 'adminSettingsErrorLoad';
+}
+
 function mapLoginErrorKey(err: unknown): MessageKey {
   if (err instanceof ApiError) {
     if (err.code === 'unauthorized') return 'loginErrorInvalid';
@@ -179,6 +193,8 @@ export function createCentralStore(api: DiagSpanApiClient) {
   let historyCompareRequestSeq = 0;
   let adminHistoryRequestSeq = 0;
   let adminAuditRequestSeq = 0;
+  let adminSystemSettingsRequestSeq = 0;
+  let adminSystemSettingsSaveSeq = 0;
 
   const phase = ref<AuthPhase>('booting');
   const bootErrorKey = ref<MessageKey | null>(null);
@@ -194,6 +210,7 @@ export function createCentralStore(api: DiagSpanApiClient) {
     | 'admin-mcp'
     | 'admin-history'
     | 'admin-audit'
+    | 'admin-settings'
   >('workspace');
   const sessionVersion = ref(0);
   const scopeInvalidatedVersion = ref(0);
@@ -303,6 +320,15 @@ export function createCentralStore(api: DiagSpanApiClient) {
   const adminAuditLoaded = ref(false);
   const adminAuditErrorKey = ref<MessageKey | null>(null);
 
+  const adminSystemSettings = ref<AdminSystemSettingsResponse | null>(null);
+  const adminSystemSettingsLoading = ref(false);
+  const adminSystemSettingsLoaded = ref(false);
+  const adminSystemSettingsSaving = ref(false);
+  const adminSystemSettingsErrorKey = ref<MessageKey | null>(null);
+  const adminSystemSettingsConflict = ref(false);
+  const adminSystemSettingsNoticeKey = ref<MessageKey | null>(null);
+  const adminSystemSettingsRevisionVersion = ref(0);
+
   const inFlightActions = ref<Record<string, boolean>>({});
   const actionErrorKey = ref<MessageKey | null>(null);
   const actionNoticeKey = ref<MessageKey | null>(null);
@@ -386,6 +412,8 @@ export function createCentralStore(api: DiagSpanApiClient) {
     historyCompareRequestSeq += 1;
     adminHistoryRequestSeq += 1;
     adminAuditRequestSeq += 1;
+    adminSystemSettingsRequestSeq += 1;
+    adminSystemSettingsSaveSeq += 1;
     invalidateMcpSecretContext();
     mcpPersonal.value = null;
     mcpPersonalLoading.value = false;
@@ -441,6 +469,18 @@ export function createCentralStore(api: DiagSpanApiClient) {
     }
   }
 
+  function clearAdminSystemSettingsState() {
+    adminSystemSettingsRequestSeq += 1;
+    adminSystemSettingsSaveSeq += 1;
+    adminSystemSettings.value = null;
+    adminSystemSettingsLoading.value = false;
+    adminSystemSettingsLoaded.value = false;
+    adminSystemSettingsSaving.value = false;
+    adminSystemSettingsErrorKey.value = null;
+    adminSystemSettingsConflict.value = false;
+    adminSystemSettingsNoticeKey.value = null;
+  }
+
   function clearSensitiveData() {
     dashboard.value = null;
     dashboardLoading.value = false;
@@ -461,6 +501,7 @@ export function createCentralStore(api: DiagSpanApiClient) {
     clearMcpState();
     clearHistoryState(true);
     clearAdminHistoryAndAuditState(true);
+    clearAdminSystemSettingsState();
 
     layoutSaving.value = false;
     layoutErrorKey.value = null;
@@ -510,6 +551,7 @@ export function createCentralStore(api: DiagSpanApiClient) {
 
     clearHistoryState(false);
     clearAdminHistoryAndAuditState(false);
+    clearAdminSystemSettingsState();
 
     scopeInvalidatedVersion.value += 1;
   }
@@ -1376,7 +1418,129 @@ export function createCentralStore(api: DiagSpanApiClient) {
     await refreshHistory({ deviceId: '', sessionId, ticket: '', offset: 0, limit: 25 });
   }
 
+  async function refreshAdminSystemSettings(options: { force?: boolean } = {}): Promise<boolean> {
+    if (phase.value !== 'authenticated' || (!options.force && adminSystemSettingsLoading.value)) {
+      return false;
+    }
+    const epoch = sessionEpoch;
+    const seq = ++adminSystemSettingsRequestSeq;
+    adminSystemSettingsLoading.value = true;
+    adminSystemSettingsErrorKey.value = null;
+    adminSystemSettingsConflict.value = false;
+    adminSystemSettingsNoticeKey.value = null;
+    try {
+      const data = await api.getAdminSystemSettings();
+      if (
+        epoch !== sessionEpoch ||
+        seq !== adminSystemSettingsRequestSeq ||
+        activeSection.value !== 'admin-settings' ||
+        phase.value !== 'authenticated'
+      ) {
+        return false;
+      }
+      adminSystemSettings.value = data;
+      adminSystemSettingsLoaded.value = true;
+      adminSystemSettingsConflict.value = false;
+      adminSystemSettingsRevisionVersion.value += 1;
+      return true;
+    } catch (err) {
+      if (
+        epoch !== sessionEpoch ||
+        seq !== adminSystemSettingsRequestSeq ||
+        phase.value !== 'authenticated'
+      ) {
+        return false;
+      }
+      if (err instanceof ApiError && err.code === 'unauthorized') {
+        handleSessionExpired();
+        return false;
+      }
+      if (err instanceof ApiError && err.code === 'forbidden') {
+        invalidateScopedData();
+      }
+      adminSystemSettingsErrorKey.value = mapAdminSystemSettingsErrorKey(err);
+      return false;
+    } finally {
+      if (epoch === sessionEpoch && seq === adminSystemSettingsRequestSeq) {
+        adminSystemSettingsLoading.value = false;
+      }
+    }
+  }
+
+  async function saveAdminSystemSettings(
+    payload: UpdateAdminSystemSettingsRequest
+  ): Promise<ActionResult> {
+    if (phase.value !== 'authenticated' || adminSystemSettingsSaving.value) {
+      return { ok: false };
+    }
+    const epoch = sessionEpoch;
+    adminSystemSettingsRequestSeq += 1;
+    adminSystemSettingsLoading.value = false;
+    const seq = ++adminSystemSettingsSaveSeq;
+    adminSystemSettingsSaving.value = true;
+    adminSystemSettingsErrorKey.value = null;
+    adminSystemSettingsConflict.value = false;
+    adminSystemSettingsNoticeKey.value = null;
+    actionErrorKey.value = null;
+    actionNoticeKey.value = null;
+    const isReset = 'reset' in payload && payload.reset === true;
+    try {
+      const updated = await api.updateAdminSystemSettings(payload);
+      if (
+        epoch !== sessionEpoch ||
+        seq !== adminSystemSettingsSaveSeq ||
+        activeSection.value !== 'admin-settings' ||
+        phase.value !== 'authenticated'
+      ) {
+        return { ok: false };
+      }
+      adminSystemSettings.value = updated;
+      adminSystemSettingsLoaded.value = true;
+      adminSystemSettingsConflict.value = false;
+      adminSystemSettingsRevisionVersion.value += 1;
+      adminSystemSettingsNoticeKey.value = isReset
+        ? 'adminSettingsResetSuccess'
+        : 'adminSettingsSavedSuccess';
+      return { ok: true };
+    } catch (err) {
+      if (epoch !== sessionEpoch || seq !== adminSystemSettingsSaveSeq) {
+        return { ok: false };
+      }
+      if (err instanceof ApiError && err.code === 'unauthorized') {
+        handleSessionExpired();
+        return { ok: false, errorKey: 'sessionExpired' };
+      }
+      if (err instanceof ApiError && err.code === 'forbidden') {
+        invalidateScopedData();
+        adminSystemSettingsErrorKey.value = 'adminSettingsErrorForbidden';
+        return { ok: false, errorKey: 'adminSettingsErrorForbidden' };
+      }
+      if (err instanceof ApiError && err.code === 'conflict') {
+        adminSystemSettingsConflict.value = true;
+        adminSystemSettingsErrorKey.value = 'adminSettingsErrorConflict';
+        return { ok: false, errorKey: 'adminSettingsErrorConflict' };
+      }
+      const errKey = mapAdminSystemSettingsErrorKey(err);
+      adminSystemSettingsErrorKey.value = errKey;
+      return { ok: false, errorKey: errKey };
+    } finally {
+      if (epoch === sessionEpoch && seq === adminSystemSettingsSaveSeq) {
+        adminSystemSettingsSaving.value = false;
+      }
+    }
+  }
+
+  function dismissAdminSystemSettingsFeedback() {
+    adminSystemSettingsNoticeKey.value = null;
+    if (!adminSystemSettingsConflict.value) {
+      adminSystemSettingsErrorKey.value = null;
+    }
+  }
+
   async function selectSection(section: WorkspaceSection): Promise<void> {
+    if (section === 'admin-settings' && (!user.value || !isAdminRole(user.value.role))) {
+      return;
+    }
     if (section !== 'diagnostics' && activeSection.value === 'diagnostics') {
       clearDiagnosticsState(true);
     }
@@ -1394,6 +1558,9 @@ export function createCentralStore(api: DiagSpanApiClient) {
       adminAuditRequestSeq += 1;
       adminAuditItems.value = [];
       adminAuditLoaded.value = false;
+    }
+    if (section !== 'admin-settings' && activeSection.value === 'admin-settings') {
+      clearAdminSystemSettingsState();
     }
     if (section !== 'diagnostics') {
       previousSection.value = section;
@@ -1420,6 +1587,8 @@ export function createCentralStore(api: DiagSpanApiClient) {
       await refreshAdminHistory();
     } else if (section === 'admin-audit') {
       await refreshAdminAudit();
+    } else if (section === 'admin-settings') {
+      await refreshAdminSystemSettings();
     }
   }
 
@@ -1445,6 +1614,8 @@ export function createCentralStore(api: DiagSpanApiClient) {
     historyCompareRequestSeq += 1;
     adminHistoryRequestSeq += 1;
     adminAuditRequestSeq += 1;
+    adminSystemSettingsRequestSeq += 1;
+    adminSystemSettingsSaveSeq += 1;
     invalidateMcpSecretContext();
     phase.value = 'booting';
     bootErrorKey.value = null;
@@ -2017,6 +2188,14 @@ export function createCentralStore(api: DiagSpanApiClient) {
     adminAuditLoading,
     adminAuditLoaded,
     adminAuditErrorKey,
+    adminSystemSettings,
+    adminSystemSettingsLoading,
+    adminSystemSettingsLoaded,
+    adminSystemSettingsSaving,
+    adminSystemSettingsErrorKey,
+    adminSystemSettingsConflict,
+    adminSystemSettingsNoticeKey,
+    adminSystemSettingsRevisionVersion,
     inFlightActions,
     actionErrorKey,
     actionNoticeKey,
@@ -2054,6 +2233,9 @@ export function createCentralStore(api: DiagSpanApiClient) {
     updateAdminHistoryUser,
     runAdminHistoryCleanup,
     refreshAdminAudit,
+    refreshAdminSystemSettings,
+    saveAdminSystemSettings,
+    dismissAdminSystemSettingsFeedback,
     openDiagnostics,
     closeDiagnostics,
     reloadDiagnosticsCache,

@@ -324,6 +324,20 @@ public sealed class MySqlSchemaInitializer : ICentralSchemaInitializer
             KEY idx_central_audit_source_action (source, action)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
         """,
+        """
+        CREATE TABLE IF NOT EXISTS central_system_settings (
+            singleton_id TINYINT NOT NULL,
+            revision INT NOT NULL,
+            runtime_json TEXT NULL,
+            device_json TEXT NULL,
+            ldap_json MEDIUMTEXT NULL,
+            ldap_bind_password_mode VARCHAR(32) NOT NULL,
+            ldap_bind_password_protected MEDIUMTEXT NULL,
+            updated_at_utc VARCHAR(64) NOT NULL,
+            updated_by VARCHAR(128) NOT NULL,
+            PRIMARY KEY (singleton_id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+        """,
     ];
 
     private readonly IDbConnectionFactory _connectionFactory;
@@ -366,18 +380,23 @@ public sealed class CentralStartupStorageService : IHostedService
     public async Task StartAsync(CancellationToken cancellationToken)
     {
         var storage = _options.Value.Storage;
-        if (_environment.IsEnvironment("Testing") && storage.UseInMemoryForTesting)
+        if (!(_environment.IsEnvironment("Testing") && storage.UseInMemoryForTesting))
         {
-            return;
+            // Force connection string validation immediately on startup (fail closed when missing).
+            _ = _serviceProvider.GetRequiredService<IDbConnectionFactory>();
+
+            if (storage.InitializeSchemaOnStartup)
+            {
+                var initializer = _serviceProvider.GetRequiredService<ICentralSchemaInitializer>();
+                await initializer.InitializeAsync(cancellationToken).ConfigureAwait(false);
+            }
         }
 
-        // Force connection string validation immediately on startup (fail closed when missing).
-        _ = _serviceProvider.GetRequiredService<IDbConnectionFactory>();
-
-        if (storage.InitializeSchemaOnStartup)
+        // Load persisted system setting overrides after schema initialization and before device server startup.
+        var systemSettings = _serviceProvider.GetService<DiagSpan.Central.SystemSettings.SystemSettingsService>();
+        if (systemSettings is not null)
         {
-            var initializer = _serviceProvider.GetRequiredService<ICentralSchemaInitializer>();
-            await initializer.InitializeAsync(cancellationToken).ConfigureAwait(false);
+            await systemSettings.LoadFromStoreOnStartupAsync(cancellationToken).ConfigureAwait(false);
         }
     }
 

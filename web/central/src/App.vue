@@ -12,6 +12,7 @@ import CreateMcpTokenDialog from './components/CreateMcpTokenDialog.vue';
 import DeleteGroupDialog from './components/DeleteGroupDialog.vue';
 import GroupFormDialog from './components/GroupFormDialog.vue';
 import LoginView from './components/LoginView.vue';
+import ResetSystemSettingsDialog from './components/ResetSystemSettingsDialog.vue';
 import RevokeDeviceDialog from './components/RevokeDeviceDialog.vue';
 import RevokeMcpTokenDialog from './components/RevokeMcpTokenDialog.vue';
 import SaveSnapshotDialog from './components/SaveSnapshotDialog.vue';
@@ -77,6 +78,10 @@ const cleanupHistoryOpen = ref(false);
 const cleanupHistorySubmitting = ref(false);
 const cleanupHistoryErrorKey = ref<MessageKey | null>(null);
 
+const resetSystemSettingsOpen = ref(false);
+const resetSystemSettingsSubmitting = ref(false);
+const resetSystemSettingsErrorKey = ref<MessageKey | null>(null);
+
 const elementLocale = computed(() => (i18n.isZh.value ? zhCnLocale : enLocale));
 const isAdmin = computed(() =>
   store.user.value ? isAdminRole(store.user.value.role) : false
@@ -126,6 +131,10 @@ function resetAllDialogs() {
   cleanupHistoryOpen.value = false;
   cleanupHistorySubmitting.value = false;
   cleanupHistoryErrorKey.value = null;
+
+  resetSystemSettingsOpen.value = false;
+  resetSystemSettingsSubmitting.value = false;
+  resetSystemSettingsErrorKey.value = null;
 }
 
 watch(
@@ -466,6 +475,46 @@ async function handleCleanupHistoryConfirm() {
     cleanupHistoryErrorKey.value = result.errorKey ?? 'actionErrorServer';
   }
 }
+
+function openResetSystemSettingsDialog() {
+  if (!isAdmin.value || !store.adminSystemSettings.value?.canEditLdap) return;
+  resetSystemSettingsErrorKey.value = null;
+  resetSystemSettingsOpen.value = true;
+}
+
+function closeResetSystemSettingsDialog() {
+  if (resetSystemSettingsSubmitting.value) return;
+  resetSystemSettingsOpen.value = false;
+  resetSystemSettingsErrorKey.value = null;
+}
+
+async function handleResetSystemSettingsConfirm() {
+  const current = store.adminSystemSettings.value;
+  if (!current || !current.canEditLdap) {
+    resetSystemSettingsOpen.value = false;
+    resetSystemSettingsErrorKey.value = null;
+    return;
+  }
+  resetSystemSettingsSubmitting.value = true;
+  resetSystemSettingsErrorKey.value = null;
+  const result = await store.saveAdminSystemSettings({
+    revision: current.revision,
+    reset: true
+  });
+  resetSystemSettingsSubmitting.value = false;
+  if (
+    result.ok ||
+    store.phase.value !== 'authenticated' ||
+    result.errorKey === 'adminSettingsErrorForbidden' ||
+    result.errorKey === 'adminSettingsErrorConflict' ||
+    !resetSystemSettingsOpen.value
+  ) {
+    resetSystemSettingsOpen.value = false;
+    resetSystemSettingsErrorKey.value = null;
+  } else {
+    resetSystemSettingsErrorKey.value = result.errorKey ?? 'actionErrorServer';
+  }
+}
 </script>
 
 <template>
@@ -473,7 +522,7 @@ async function handleCleanupHistoryConfirm() {
     <!-- Booting session check -->
     <main v-if="store.phase.value === 'booting'" class="boot-screen" data-testid="booting-view">
       <div class="box boot-card">
-        <BrandMark :subtitle="i18n.t('brandSubtitle')" />
+        <BrandMark :i18n="i18n" :subtitle="i18n.t('brandSubtitle')" />
         <p class="sub">{{ i18n.t('bootChecking') }}</p>
       </div>
     </main>
@@ -481,7 +530,7 @@ async function handleCleanupHistoryConfirm() {
     <!-- Boot network/server error -->
     <main v-else-if="store.phase.value === 'boot_error'" class="boot-screen" data-testid="boot-error">
       <div class="box boot-card">
-        <BrandMark :subtitle="i18n.t('brandSubtitle')" />
+        <BrandMark :i18n="i18n" :subtitle="i18n.t('brandSubtitle')" />
         <h2>{{ i18n.t('bootErrorTitle') }}</h2>
         <p class="sub">
           {{ store.bootErrorKey.value ? i18n.t(store.bootErrorKey.value) : i18n.t('bootErrorDesc') }}
@@ -521,6 +570,7 @@ async function handleCleanupHistoryConfirm() {
         @revoke-mcp-token="openRevokeMcpDialog"
         @save-snapshot="openSaveSnapshotDialog"
         @cleanup-history="openCleanupHistoryDialog"
+        @reset-system-settings="openResetSystemSettingsDialog"
         @toggle-locale="i18n.toggleLocale()"
         @toggle-theme="theme.toggleTheme()"
       />
@@ -539,6 +589,7 @@ async function handleCleanupHistoryConfirm() {
         @revoke-mcp-token="openRevokeMcpDialog"
         @save-snapshot="openSaveSnapshotDialog"
         @cleanup-history="openCleanupHistoryDialog"
+        @reset-system-settings="openResetSystemSettingsDialog"
         @toggle-locale="i18n.toggleLocale()"
         @toggle-theme="theme.toggleTheme()"
       />
@@ -624,6 +675,15 @@ async function handleCleanupHistoryConfirm() {
         :error-key="cleanupHistoryErrorKey"
         @close="closeCleanupHistoryDialog"
         @confirm="handleCleanupHistoryConfirm"
+      />
+
+      <ResetSystemSettingsDialog
+        :open="resetSystemSettingsOpen"
+        :i18n="i18n"
+        :submitting="resetSystemSettingsSubmitting"
+        :error-key="resetSystemSettingsErrorKey"
+        @close="closeResetSystemSettingsDialog"
+        @confirm="handleResetSystemSettingsConfirm"
       />
     </template>
   </ElConfigProvider>

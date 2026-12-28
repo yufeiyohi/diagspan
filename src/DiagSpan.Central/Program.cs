@@ -12,6 +12,7 @@ using DiagSpan.Central.Mcp;
 using DiagSpan.Central.Models;
 using DiagSpan.Central.Persistence;
 using DiagSpan.Central.Security;
+using DiagSpan.Central.SystemSettings;
 using DiagSpan.Core.Security;
 using DiagSpan.Core.Sessions;
 using DiagSpan.Core.Storage;
@@ -38,6 +39,8 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Logging.AddFilter("ModelContextProtocol", LogLevel.None);
 
 builder.Services.Configure<CentralOptions>(builder.Configuration.GetSection(CentralOptions.SectionName));
+builder.Services.AddSingleton<SystemSettingsOverlayState>();
+builder.Services.AddSingleton<IPostConfigureOptions<CentralOptions>, SystemSettingsPostConfigureOptions>();
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddHttpContextAccessor();
 
@@ -73,6 +76,7 @@ builder.Services.AddSingleton<InMemoryHistoryStore>(sp => new InMemoryHistorySto
     sp.GetRequiredService<InMemoryTrustedDeviceStore>(),
     () => sp.GetRequiredService<InMemoryDeviceGroupStore>().GetDeviceMembershipsSnapshot()));
 builder.Services.AddSingleton<InMemoryAuditStore>();
+builder.Services.AddSingleton<InMemorySystemSettingsStore>();
 builder.Services.AddSingleton<InMemoryDeviceGroupStore>(sp => new InMemoryDeviceGroupStore(
     sp.GetRequiredService<InMemorySessionOwnershipStore>(),
     sp.GetRequiredService<InMemorySessionWorkStore>(),
@@ -139,7 +143,13 @@ builder.Services.AddSingleton<IAuditStore>(sp =>
         ? sp.GetRequiredService<InMemoryAuditStore>()
         : new MySqlAuditStore(sp.GetRequiredService<IDbConnectionFactory>()));
 
+builder.Services.AddSingleton<ISystemSettingsStore>(sp =>
+    IsInMemoryTestingEnabled(sp)
+        ? sp.GetRequiredService<InMemorySystemSettingsStore>()
+        : new MySqlSystemSettingsStore(sp.GetRequiredService<IDbConnectionFactory>()));
+
 builder.Services.AddSingleton<CentralAuditLogger>();
+builder.Services.AddSingleton<SystemSettingsService>();
 builder.Services.AddSingleton<DiagnosticHistoryService>();
 builder.Services.AddSingleton<HistoryRetentionCleanupHostedService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<HistoryRetentionCleanupHostedService>());
@@ -169,7 +179,7 @@ builder.Services
         serverOptions.ServerInfo = new Implementation
         {
             Name = "DiagSpan Central",
-            Version = "0.3.0",
+            Version = "0.3.1",
         };
     })
     .WithHttpTransport(httpOptions =>
@@ -210,7 +220,11 @@ builder.Services
 builder.Services.AddOptions<HttpServerTransportOptions>()
     .Configure<TimeProvider>((options, timeProvider) => options.TimeProvider = timeProvider);
 
-builder.Services.AddSingleton<DiagSpanDeviceServerHostedService>();
+builder.Services.AddSingleton<DiagSpanDeviceServerHostedService>(sp => new DiagSpanDeviceServerHostedService(
+    sp.GetRequiredService<IOptionsMonitor<CentralOptions>>(),
+    sp.GetRequiredService<ITrustedDeviceStore>(),
+    sp.GetRequiredService<TimeProvider>(),
+    sp.GetRequiredService<ILogger<DiagSpanDeviceServerHostedService>>()));
 builder.Services.AddSingleton<IDeviceServerAccessor>(sp => sp.GetRequiredService<DiagSpanDeviceServerHostedService>());
 builder.Services.AddHostedService(sp => sp.GetRequiredService<DiagSpanDeviceServerHostedService>());
 
@@ -218,9 +232,10 @@ builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationSc
     .AddCookie();
 
 builder.Services.AddOptions<CookieAuthenticationOptions>(CookieAuthenticationDefaults.AuthenticationScheme)
-    .Configure<IOptions<CentralOptions>>((options, centralOptionsAccessor) =>
+    .Configure<IOptions<CentralOptions>, TimeProvider>((options, centralOptionsAccessor, timeProvider) =>
     {
         var timeoutMinutes = Math.Clamp(centralOptionsAccessor.Value.SessionTimeoutMinutes, 5, 1440);
+        options.TimeProvider = timeProvider;
         options.Cookie.Name = CentralAuthSession.CookieName;
         options.Cookie.HttpOnly = true;
         options.Cookie.SameSite = SameSiteMode.Strict;
@@ -261,12 +276,14 @@ builder.Services.AddRateLimiter(options =>
     {
         var rateOpts = httpContext.RequestServices
             .GetRequiredService<IOptionsMonitor<CentralOptions>>().CurrentValue.RateLimit;
-        var permitLimit = Math.Max(1, rateOpts.LoginPermitLimit);
-        var window = TimeSpan.FromSeconds(Math.Max(1, rateOpts.LoginWindowSeconds));
+        var permitLimit = Math.Clamp(rateOpts.LoginPermitLimit, SystemSettingsLimits.MinLoginPermitLimit, SystemSettingsLimits.MaxLoginPermitLimit);
+        var windowSeconds = Math.Clamp(rateOpts.LoginWindowSeconds, SystemSettingsLimits.MinLoginWindowSeconds, SystemSettingsLimits.MaxLoginWindowSeconds);
+        var window = TimeSpan.FromSeconds(windowSeconds);
         var remoteKey = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        var partitionKey = $"{remoteKey}|{permitLimit}|{windowSeconds}";
 
         return RateLimitPartition.GetFixedWindowLimiter(
-            remoteKey,
+            partitionKey,
             _ => new FixedWindowRateLimiterOptions
             {
                 PermitLimit = permitLimit,
@@ -342,7 +359,7 @@ app.MapPost("/api/login", async (
     IMcpStore mcpStore,
     ILdapSessionScopeSnapshotStore scopeSnapshotStore,
     CentralAuditLogger auditLogger,
-    IOptions<CentralOptions> centralOptionsAccessor,
+    IOptionsMonitor<CentralOptions> centralOptionsMonitor,
     TimeProvider timeProvider,
     CancellationToken ct) =>
 {
@@ -363,12 +380,16 @@ app.MapPost("/api/login", async (
     var ensuredUser = await mcpStore.EnsureUserAsync(user.Provider, user.UserKey, user.Username, nowUtc, ct);
     await auditLogger.RecordAsync(AuditSources.Web, user.Username, AuditActions.AuthLogin, ensuredUser.UserId, "ok");
 
+    var timeoutMinutes = Math.Clamp(
+        centralOptionsMonitor.CurrentValue.SessionTimeoutMinutes,
+        SystemSettingsLimits.MinSessionTimeoutMinutes,
+        SystemSettingsLimits.MaxSessionTimeoutMinutes);
+    var expiresAtUtc = nowUtc.AddMinutes(timeoutMinutes);
+
     var sessionUser = user;
     if (string.Equals(user.Provider, CentralAuthProviders.Ldap, StringComparison.Ordinal)
         && !string.Equals(user.Role, CentralRoles.Admin, StringComparison.Ordinal))
     {
-        var timeoutMinutes = Math.Clamp(centralOptionsAccessor.Value.SessionTimeoutMinutes, 5, 1440);
-        var expiresAtUtc = nowUtc.AddMinutes(timeoutMinutes);
         if (!scopeSnapshotStore.TryCreateSnapshot(
             user.Provider,
             user.UserKey,
@@ -390,6 +411,8 @@ app.MapPost("/api/login", async (
         {
             IsPersistent = false,
             AllowRefresh = false,
+            IssuedUtc = nowUtc,
+            ExpiresUtc = expiresAtUtc,
         });
 
     var savedLayout = await preferenceStore.GetLayoutAsync(user.Provider, user.UserKey, ct);
@@ -1369,6 +1392,7 @@ app.MapPost("/api/sessions/{sessionId}/release", async (
 app.MapSessionDiagnosticsEndpoints();
 app.MapMcpManagementEndpoints();
 app.MapHistoryAndAuditEndpoints();
+app.MapSystemSettingsEndpoints();
 app.MapMcp("/mcp");
 
 app.MapFallback(async context =>

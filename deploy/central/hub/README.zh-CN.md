@@ -1,8 +1,10 @@
-# DiagSpan Central `v0.3.0` Linux 容器快速部署指南（外置 MySQL 8.4）
+# DiagSpan Central `v0.3.1` Linux 容器快速部署指南（外置 MySQL 8.4）
 
-本部署包对应 **Docker Hub 镜像 `yufeiyohi/diagspan-central:0.3.0`** 与 **GitHub `yufeiyohi/diagspan` Release 标签 `v0.3.0`**，仅拉取预构建 Linux 镜像并连接用户自建的**外置 MySQL 8.4**，无需现场构建镜像。
+本部署包对应 **Docker Hub 镜像 `yufeiyohi/diagspan-central:0.3.1`** 与 **GitHub `yufeiyohi/diagspan` Release 标签 `v0.3.1`**，仅拉取预构建 Linux 镜像并连接用户自建的**外置 MySQL 8.4**，无需现场构建镜像。
 
-> **版本区分**：`v0.3.0` 仅发布 Linux 服务端镜像与本 Compose 部署包；Windows 客户端（`DiagSpan.Client.exe`）与桌面服务端仍为 **`v0.2.0`**（协议 v4，未变更），可直接连接 Central `v0.3.0`。
+> **版本区分**：`v0.3.1` 仅发布 Linux 服务端镜像与本 Compose 部署包；Windows 客户端（`DiagSpan.Client.exe`）与桌面服务端仍为 **`v0.2.0`**（协议 v4，未变更，仍为 GitHub **Latest**），可直接连接 Central `v0.3.1`。
+>
+> **从 `0.3.0` 离线升级与回滚**：若现有环境采用单 `central` 服务 + 外置 MySQL + 既有独立反向代理部署，请参考离线升级与回滚运维手册：[deploy/central/update/README.zh-CN.md](https://github.com/yufeiyohi/diagspan/blob/v0.3.1/deploy/central/update/README.zh-CN.md)（回滚仅恢复应用镜像与 `compose.yaml`，不会自动回退数据库）。
 
 ---
 
@@ -21,7 +23,7 @@
 
 ```bash
 mkdir -p /opt/diagspan-central
-tar -xzf DiagSpan-Central-0.3.0-compose.tar.gz -C /opt/diagspan-central
+tar -xzf DiagSpan-Central-0.3.1-compose.tar.gz -C /opt/diagspan-central
 cd /opt/diagspan-central
 
 cp .env.example .env
@@ -66,7 +68,7 @@ CENTRAL_MYSQL_CONNECTION_STRING='Server=mysql.lan.example;Port=3306;Database=dia
 
 ```bash
 read -r -s -p "Admin password: " ADMIN_PW && echo
-printf '%s\n' "$ADMIN_PW" | docker run --rm -i yufeiyohi/diagspan-central:0.3.0 hash-password
+printf '%s\n' "$ADMIN_PW" | docker run --rm -i yufeiyohi/diagspan-central:0.3.1 hash-password
 unset ADMIN_PW
 ```
 
@@ -187,3 +189,20 @@ curl --fail --cacert /path/to/lan-root-ca.pem \
 - **单端口 `edge` 模式补充说明**：
   - 设备流量剥离内部 PROXY protocol 后以原始字节透传至 `central:8443`，因此 Central 看到的设备来源 IP 为 `CENTRAL_EDGE_IPV4`（默认 `172.30.240.2`）而非终端真实局域网 IP；请勿依赖 IP CIDR 自动分组推荐，改由管理员手动分组。
   - 若有不发送 TLS ALPN 的 HTTP/MCP 客户端需共用 443，请参考 `edge/nginx.conf` 中的 Split-SNI 注释段改用双域名分流。
+
+---
+
+## 9. Web 系统设置（运行参数 / 设备服务 / LDAP）
+
+Central 支持管理员通过 Web 管理页（`GET`/`PUT /api/admin/system-settings`）查看并覆写部分可运维配置，持久化保存在外置 MySQL 的 `central_system_settings` 单例表中（不读写 `.env`）：
+
+- **权限边界**：
+  - 所有 `admin` 角色（含 LDAP 管理员与本地应急管理员）可查看系统设置，并修改**运行参数**（会话超时、登录限流、诊断超时与冷却）和**设备 mTLS 服务参数**（启用开关、审批超时、会话时长、断线宽限）。
+  - 仅**本地应急管理员**（`provider=local`）可修改 **LDAP 配置**或执行**重置回启动环境默认值**（`reset: true`）。
+- **生效方式**：
+  - **运行参数与 LDAP**：保存成功后即时热生效（新会话超时仅作用于后续新登录）。启用 LDAP 仅允许 `ldaps://` 且仍沿用容器启动环境中的 OpenLDAP TLS 校验策略（`LDAPTLS_REQCERT=demand` 及只读挂载的 CA 证书）。
+  - **设备 mTLS 服务**：修改后不会中断当前在线设备，将在下一次重启 `central` 容器（`docker compose restart central`）时生效；开启前须确保 `./certs/device` 已预置有效证书与私钥。
+- **凭据加密与恢复**：
+  - 通过 Web 保存的 LDAP 绑定密码使用 ASP.NET Core DataProtection（依赖持久化卷 `central_dp_keys`）加密后再写入数据库，不会以明文落库；修改 LDAP `serverUrl` 或 `bindDn` 时必须重新输入密码或显式清空，且不会把 `.env` 中的旧密码转发到新地址。
+  - 若 `central_dp_keys` 丢失导致密文无法解密，LDAP 认证将自动 fail-closed 停用，本地应急管理员仍可登录 Web 替换密码或重置配置以恢复服务。
+- **仅部署期配置（不可在 Web 查看或修改）**：数据库连接串、监听端口与地址、反向代理信任配置、证书与 CA 路径、本地应急管理员账号与密码哈希均仅由 `.env` 与 Compose 控制，不在 Web 暴露。

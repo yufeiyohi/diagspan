@@ -35,7 +35,7 @@ public sealed class MySqlPersistenceTests
         await initializer.InitializeAsync(CancellationToken.None);
         await initializer.InitializeAsync(CancellationToken.None);
 
-        Assert.Equal(34, recordedSql.Count);
+        Assert.Equal(36, recordedSql.Count);
         Assert.All(recordedSql, sql => Assert.Contains("CREATE TABLE IF NOT EXISTS", sql, StringComparison.OrdinalIgnoreCase));
         Assert.Contains(recordedSql, sql => sql.Contains("central_user_preferences", StringComparison.Ordinal));
         Assert.Contains(recordedSql, sql => sql.Contains("central_trusted_devices", StringComparison.Ordinal));
@@ -59,6 +59,7 @@ public sealed class MySqlPersistenceTests
         Assert.Contains(recordedSql, sql => sql.Contains("central_diagnostic_snapshots", StringComparison.Ordinal)
             && sql.Contains("utf8mb4_bin", StringComparison.OrdinalIgnoreCase));
         Assert.Contains(recordedSql, sql => sql.Contains("central_audit_log", StringComparison.Ordinal));
+        Assert.Contains(recordedSql, sql => sql.Contains("central_system_settings", StringComparison.Ordinal));
     }
 
     [Fact]

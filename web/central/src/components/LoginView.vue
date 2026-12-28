@@ -45,7 +45,7 @@ onBeforeUnmount(() => {
 <template>
   <main class="login" data-testid="login-view">
     <section class="poster" aria-hidden="false">
-      <BrandMark :subtitle="i18n.t('brandSubtitle')" />
+      <BrandMark :i18n="i18n" :subtitle="i18n.t('brandSubtitle')" />
       <div>
         <div class="mono">{{ i18n.t('brandTagline') }}</div>
         <h1>
@@ -91,7 +91,7 @@ onBeforeUnmount(() => {
     </section>
 
     <section class="loginform">
-      <BrandMark :subtitle="i18n.t('brandSubtitle')" />
+      <BrandMark :i18n="i18n" :subtitle="i18n.t('brandSubtitle')" />
 
       <div class="between">
         <div>

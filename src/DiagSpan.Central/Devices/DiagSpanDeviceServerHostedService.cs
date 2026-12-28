@@ -10,7 +10,7 @@ namespace DiagSpan.Central.Devices;
 
 public sealed class DiagSpanDeviceServerHostedService : IHostedService, IDeviceServerAccessor, IAsyncDisposable
 {
-    private readonly IOptions<CentralOptions> _options;
+    private readonly Func<DeviceServerOptions> _getDeviceOptions;
     private readonly ITrustedDeviceStore _trustedDeviceStore;
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<DiagSpanDeviceServerHostedService> _logger;
@@ -18,13 +18,26 @@ public sealed class DiagSpanDeviceServerHostedService : IHostedService, IDeviceS
     private DiagSpanTlsServer? _server;
     private X509Certificate2? _certificate;
 
+    [ActivatorUtilitiesConstructor]
+    public DiagSpanDeviceServerHostedService(
+        IOptionsMonitor<CentralOptions> optionsMonitor,
+        ITrustedDeviceStore trustedDeviceStore,
+        TimeProvider timeProvider,
+        ILogger<DiagSpanDeviceServerHostedService> logger)
+    {
+        _getDeviceOptions = () => optionsMonitor.CurrentValue.DeviceServer;
+        _trustedDeviceStore = trustedDeviceStore;
+        _timeProvider = timeProvider;
+        _logger = logger;
+    }
+
     public DiagSpanDeviceServerHostedService(
         IOptions<CentralOptions> options,
         ITrustedDeviceStore trustedDeviceStore,
         TimeProvider timeProvider,
         ILogger<DiagSpanDeviceServerHostedService> logger)
     {
-        _options = options;
+        _getDeviceOptions = () => options.Value.DeviceServer;
         _trustedDeviceStore = trustedDeviceStore;
         _timeProvider = timeProvider;
         _logger = logger;
@@ -37,7 +50,7 @@ public sealed class DiagSpanDeviceServerHostedService : IHostedService, IDeviceS
 
     public async Task StartAsync(CancellationToken cancellationToken)
     {
-        var cfg = _options.Value.DeviceServer;
+        var cfg = _getDeviceOptions();
         if (!cfg.Enabled)
         {
             _logger.LogInformation("DiagSpan mTLS device server is disabled.");

@@ -14,7 +14,7 @@ OUT_DIR="${TMP_ROOT}/out"
 EXTRACT_DIR="${TMP_ROOT}/extract"
 mkdir -p "${OUT_DIR}" "${EXTRACT_DIR}"
 
-VERSION="0.3.0"
+VERSION="0.3.1"
 TARBALL="${OUT_DIR}/DiagSpan-Central-${VERSION}-compose.tar.gz"
 
 fail() {
@@ -132,7 +132,7 @@ cmp -s "${REPO_ROOT}/deploy/central/hub/README.zh-CN.md" "${EXTRACT_DIR}/README.
   || fail "README.zh-CN.md differs from deploy/central/hub/README.zh-CN.md"
 
 for doc_token in \
-  "yufeiyohi/diagspan-central:0.3.0" \
+  "yufeiyohi/diagspan-central:${VERSION}" \
   "SslMode=VerifyFull" \
   "hash-password" \
   "serverAuth" \

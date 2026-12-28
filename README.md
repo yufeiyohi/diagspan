@@ -1,10 +1,10 @@
 # DiagSpan · 诊桥
 
-[简体中文](README.zh-CN.md) · [Releases](https://github.com/yufeiyohi/diagspan/releases) · [Builds](https://github.com/yufeiyohi/diagspan/actions/workflows/build-release.yml) · [Central Linux v0.3.0 Quickstart (中文)](deploy/central/hub/README.zh-CN.md)
+[简体中文](README.zh-CN.md) · [Releases](https://github.com/yufeiyohi/diagspan/releases) · [Builds](https://github.com/yufeiyohi/diagspan/actions/workflows/build-release.yml) · [Central Linux v0.3.1 Quickstart (中文)](deploy/central/hub/README.zh-CN.md) · [Central Offline Upgrade Guide (中文)](deploy/central/update/README.zh-CN.md)
 
-> **Release channels (`v0.3.0` Linux Central vs. `v0.2.0` Windows desktop):**
-> - **DiagSpan Central (`v0.3.0`, new Linux container image):** Docker Hub `yufeiyohi/diagspan-central:0.3.0` and Compose bundle `DiagSpan-Central-0.3.0-compose.tar.gz` (GitHub Release [`v0.3.0`](https://github.com/yufeiyohi/diagspan/releases/tag/v0.3.0), external MySQL 8.4). See [deploy/central/hub/README.zh-CN.md](deploy/central/hub/README.zh-CN.md).
-> - **Windows desktop apps (`v0.2.0`, unchanged):** `DiagSpan.Server.exe` and `DiagSpan.Client.exe` remain at [`v0.2.0`](https://github.com/yufeiyohi/diagspan/releases/tag/v0.2.0) (Protocol v4); `v0.2.0` `DiagSpan.Client.exe` connects to Central `v0.3.0` over Protocol v4 mTLS.
+> **Release channels (`v0.3.1` Linux Central vs. `v0.2.0` Windows desktop):**
+> - **DiagSpan Central (`v0.3.1`, Linux container image):** Docker Hub `yufeiyohi/diagspan-central:0.3.1` and Compose bundle `DiagSpan-Central-0.3.1-compose.tar.gz` (GitHub Release [`v0.3.1`](https://github.com/yufeiyohi/diagspan/releases/tag/v0.3.1), external MySQL 8.4). See [deploy/central/hub/README.zh-CN.md](deploy/central/hub/README.zh-CN.md); for single-service external MySQL offline upgrades and rollback from `0.3.0`, see [deploy/central/update/README.zh-CN.md](deploy/central/update/README.zh-CN.md).
+> - **Windows desktop apps (`v0.2.0`, unchanged, Latest):** `DiagSpan.Server.exe` and `DiagSpan.Client.exe` remain at [`v0.2.0`](https://github.com/yufeiyohi/diagspan/releases/tag/v0.2.0) (Protocol v4, **Latest**); `v0.2.0` `DiagSpan.Client.exe` connects to Central `v0.3.1` over Protocol v4 mTLS.
 
 DiagSpan is a pair of Windows desktop apps for **consent-based, read-only diagnostics**. A support operator can view a basic system overview from multiple approved devices. A user initiates the connection and can cancel or disconnect at any time. Neither app needs an external AI service.
 
@@ -109,7 +109,8 @@ dotnet test tests/DiagSpan.Core.Tests/DiagSpan.Core.Tests.csproj -c Release
 The core tests use loopback networking, ephemeral self-signed test identities, temporary SQLite stores and synthetic data. You can run them without the desktop apps. For packaging, see the [workflow](.github/workflows/build-release.yml).
 
 - Pushes to `main` and manual runs scan, build, test and produce the temporary `DiagSpan-win-x64` and `DiagSpan-dotnet-info` artifacts. They do **not** publish a release.
-- A pushed `vMAJOR.MINOR.PATCH` or `vMAJOR.MINOR.PATCH-beta.N` (lowercase `-beta.`, positive integer `N` without leading zeros) tag must match `Directory.Build.props` (exact case). A successful run publishes the two executables and their SHA-256 manifest without replacing existing releases. `v0.2.0` is a stable release marked **Latest**. Other `v0.*` tags and all `-beta.N` builds remain prereleases. See [GitHub Releases](https://github.com/yufeiyohi/diagspan/releases) for the final status of each version.
+- For the Windows release workflow (`.github/workflows/build-release.yml`, excluding `v0.3.*`), a pushed `vMAJOR.MINOR.PATCH` or `vMAJOR.MINOR.PATCH-beta.N` (lowercase `-beta.`, positive integer `N` without leading zeros) tag must match `Directory.Build.props` (exact case). A successful run publishes the two executables and their SHA-256 manifest without replacing existing releases. Windows `v0.2.0` remains the stable release marked **Latest**; other `v0.*` Windows tags and all `-beta.N` builds remain prereleases.
+- For Central (`v0.3.*`, `.github/workflows/central-release.yml`), CI initially creates a GitHub prerelease without changing **Latest**; `v0.3.1` is explicitly promoted to a regular release after CI completes, while Windows `v0.2.0` remains **Latest**. See [GitHub Releases](https://github.com/yufeiyohi/diagspan/releases) for the final status of each version.
 
 ## License
 

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { flushPromises, mount } from '@vue/test-utils';
+import { version } from '../package.json';
 import App from '../src/App.vue';
 import { createApiClient } from '../src/api/client';
 import type { DashboardResponse, UserProfile } from '../src/types/api';
@@ -61,7 +62,11 @@ describe('Authentication, session restore, and per-account layout persistence', 
     await flushPromises();
 
     // Renders login view with original DiagSpan icon and no prefilled password
-    expect(wrapper.find('[data-testid="login-view"]').exists()).toBe(true);
+    const loginView = wrapper.find('[data-testid="login-view"]');
+    expect(loginView.exists()).toBe(true);
+    const loginVersion = loginView.find('[data-testid="central-version"]');
+    expect(loginVersion.exists()).toBe(true);
+    expect(loginVersion.text()).toBe(`v${version}`);
     expect(wrapper.find('img[data-testid="brand-icon"]').exists()).toBe(true);
     const usernameInput = wrapper.find<HTMLInputElement>('[data-testid="login-username"]');
     const passwordInput = wrapper.find<HTMLInputElement>('[data-testid="login-password"]');
@@ -94,7 +99,11 @@ describe('Authentication, session restore, and per-account layout persistence', 
     expect(new Headers(loginInit?.headers).has('X-CSRF-Token')).toBe(false);
 
     // Enters Layout A (table) for admin
-    expect(wrapper.find('[data-testid="layout-table"]').exists()).toBe(true);
+    const tableView = wrapper.find('[data-testid="layout-table"]');
+    expect(tableView.exists()).toBe(true);
+    const tableVersion = tableView.find('[data-testid="central-version"]');
+    expect(tableVersion.exists()).toBe(true);
+    expect(tableVersion.text()).toBe(`v${version}`);
     expect(wrapper.find('[data-testid="layout-board"]').exists()).toBe(false);
 
     // Ensure no tokens/passwords/usernames were written to localStorage
@@ -123,7 +132,11 @@ describe('Authentication, session restore, and per-account layout persistence', 
     });
     await flushPromises();
 
-    expect(wrapper.find('[data-testid="layout-board"]').exists()).toBe(true);
+    const boardView = wrapper.find('[data-testid="layout-board"]');
+    expect(boardView.exists()).toBe(true);
+    const boardVersion = boardView.find('[data-testid="central-version"]');
+    expect(boardVersion.exists()).toBe(true);
+    expect(boardVersion.text()).toBe(`v${version}`);
     expect(wrapper.find('[data-testid="board-lane-pending"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="board-lane-unclaimed"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="board-lane-mine"]').exists()).toBe(true);

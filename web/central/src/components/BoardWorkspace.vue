@@ -4,6 +4,7 @@ import { ElAlert } from 'element-plus';
 import AdminAuditPanel from './AdminAuditPanel.vue';
 import AdminHistoryPanel from './AdminHistoryPanel.vue';
 import AdminMcpPanel from './AdminMcpPanel.vue';
+import AdminSystemSettingsPanel from './AdminSystemSettingsPanel.vue';
 import BrandMark from './BrandMark.vue';
 import DevicesPanel from './DevicesPanel.vue';
 import DiagnosticsPanel from './DiagnosticsPanel.vue';
@@ -51,6 +52,7 @@ const emit = defineEmits<{
   (e: 'revoke-mcp-token', payload: { token: McpTokenDto; isAdminAction: boolean }): void;
   (e: 'save-snapshot'): void;
   (e: 'cleanup-history'): void;
+  (e: 'reset-system-settings'): void;
   (e: 'toggle-locale'): void;
   (e: 'toggle-theme'): void;
 }>();
@@ -151,6 +153,7 @@ const activeSectionTitle = computed(() => {
   if (props.store.activeSection.value === 'admin-mcp') return props.i18n.t('adminMcpHeading');
   if (props.store.activeSection.value === 'admin-history') return props.i18n.t('adminHistoryHeading');
   if (props.store.activeSection.value === 'admin-audit') return props.i18n.t('adminAuditHeading');
+  if (props.store.activeSection.value === 'admin-settings') return props.i18n.t('adminSettingsHeading');
   return props.i18n.t('workspaceTitleBoard');
 });
 
@@ -192,6 +195,12 @@ const isHeaderRefreshBusy = computed(() => {
   if (props.store.activeSection.value === 'admin-audit') {
     return props.store.adminAuditLoading.value;
   }
+  if (props.store.activeSection.value === 'admin-settings') {
+    return (
+      props.store.adminSystemSettingsLoading.value ||
+      props.store.adminSystemSettingsSaving.value
+    );
+  }
   return props.store.dashboardLoading.value;
 });
 
@@ -228,6 +237,10 @@ function handleTopRefresh() {
     void props.store.refreshAdminAudit();
     return;
   }
+  if (props.store.activeSection.value === 'admin-settings') {
+    void props.store.refreshAdminSystemSettings({ force: true });
+    return;
+  }
   void props.store.refreshDashboard();
 }
 </script>
@@ -235,7 +248,7 @@ function handleTopRefresh() {
 <template>
   <div class="app-b" data-testid="layout-board">
     <header class="top-dark">
-      <BrandMark />
+      <BrandMark :i18n="i18n" />
 
       <nav class="topnav" aria-label="Primary navigation">
         <button
@@ -312,6 +325,16 @@ function handleTopRefresh() {
           @click="selectSection('admin-audit')"
         >
           {{ i18n.t('navAdminAudit') }}
+        </button>
+        <button
+          v-if="isAdmin"
+          type="button"
+          :class="{ on: store.activeSection.value === 'admin-settings' }"
+          :aria-current="store.activeSection.value === 'admin-settings' ? 'page' : undefined"
+          data-testid="nav-section-admin-settings"
+          @click="selectSection('admin-settings')"
+        >
+          {{ i18n.t('navAdminSettings') }}
         </button>
       </nav>
 
@@ -528,6 +551,14 @@ function handleTopRefresh() {
           v-else-if="store.activeSection.value === 'admin-audit' && isAdmin"
           :store="store"
           :i18n="i18n"
+        />
+
+        <!-- Admin System Settings Section -->
+        <AdminSystemSettingsPanel
+          v-else-if="store.activeSection.value === 'admin-settings' && isAdmin"
+          :store="store"
+          :i18n="i18n"
+          @reset-system-settings="emit('reset-system-settings')"
         />
 
         <!-- Triage Board Workspace -->

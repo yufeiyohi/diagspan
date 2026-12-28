@@ -718,7 +718,9 @@ public sealed class M5HistoryAndAuditTests
             var cleanupHosted = factory.Services.GetRequiredService<HistoryRetentionCleanupHostedService>();
             Assert.Null(await cleanupHosted.RunDueCleanupIfNeededAsync(CancellationToken.None));
 
-            clock.Advance(TimeSpan.FromDays(1).Add(TimeSpan.FromHours(19)));
+            var currentUtc = clock.GetUtcNow();
+            var nextCleanupDueUtc = new DateTimeOffset(currentUtc.UtcDateTime.Date.AddDays(1).AddHours(19), TimeSpan.Zero);
+            clock.Advance(nextCleanupDueUtc - currentUtc);
             var autoResult = await cleanupHosted.RunDueCleanupIfNeededAsync(CancellationToken.None);
             Assert.NotNull(autoResult);
             // Second trigger same UTC day -> skipped (bounded once per UTC day)

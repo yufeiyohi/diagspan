@@ -6,6 +6,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using DiagSpan.Central.Configuration;
 using DiagSpan.Central.Models;
+using DiagSpan.Central.SystemSettings;
 using Microsoft.Extensions.Options;
 
 namespace DiagSpan.Central.Security;
@@ -150,29 +151,8 @@ public static partial class LdapConfigValidator
             return false;
         }
 
-        if (string.IsNullOrWhiteSpace(options.ServerUrl)
-            || !Uri.TryCreate(options.ServerUrl.Trim(), UriKind.Absolute, out var uri))
+        if (!LdapUrlValidator.TryValidateStrictLdapsUrl(options.ServerUrl, out var host, out var port, out _, out safeReason))
         {
-            safeReason = "LDAP server URL is missing or invalid.";
-            return false;
-        }
-
-        if (!string.Equals(uri.Scheme, "ldaps", StringComparison.OrdinalIgnoreCase))
-        {
-            safeReason = "Only LDAPS (ldaps://) is permitted.";
-            return false;
-        }
-
-        if (string.IsNullOrWhiteSpace(uri.Host))
-        {
-            safeReason = "LDAP host is required.";
-            return false;
-        }
-
-        var port = uri.IsDefaultPort ? 636 : uri.Port;
-        if (port <= 0 || port > 65535)
-        {
-            safeReason = "LDAP port is out of range.";
             return false;
         }
 
@@ -238,7 +218,7 @@ public static partial class LdapConfigValidator
 
         var timeoutSeconds = Math.Clamp(options.TimeoutSeconds, 1, 60);
         validated = new ValidatedLdapConfig(
-            Host: uri.Host,
+            Host: host,
             Port: port,
             SearchBaseDn: options.SearchBaseDn.Trim(),
             UserFilterAttribute: attr,

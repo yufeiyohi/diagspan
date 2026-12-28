@@ -1,10 +1,10 @@
 # DiagSpan · 诊桥
 
-[English](README.md) · [下载发行版](https://github.com/yufeiyohi/diagspan/releases) · [查看构建](https://github.com/yufeiyohi/diagspan/actions/workflows/build-release.yml) · [Central Linux v0.3.0 部署指南](deploy/central/hub/README.zh-CN.md)
+[English](README.md) · [下载发行版](https://github.com/yufeiyohi/diagspan/releases) · [查看构建](https://github.com/yufeiyohi/diagspan/actions/workflows/build-release.yml) · [Central Linux v0.3.1 部署指南](deploy/central/hub/README.zh-CN.md) · [Central 离线升级手册](deploy/central/update/README.zh-CN.md)
 
-> **版本区分（`v0.3.0` Linux 镜像 vs. `v0.2.0` Windows 桌面端）：**
-> - **DiagSpan Central（`v0.3.0`，新增 Linux 容器镜像）：** Docker Hub `yufeiyohi/diagspan-central:0.3.0` 与外置 MySQL 8.4 Compose 部署包 `DiagSpan-Central-0.3.0-compose.tar.gz`（GitHub Release [`v0.3.0`](https://github.com/yufeiyohi/diagspan/releases/tag/v0.3.0)）。部署步骤见 [deploy/central/hub/README.zh-CN.md](deploy/central/hub/README.zh-CN.md)。
-> - **Windows 桌面程序（`v0.2.0`，未变更）：** `DiagSpan.Server.exe` 与 `DiagSpan.Client.exe` 保持 [`v0.2.0`](https://github.com/yufeiyohi/diagspan/releases/tag/v0.2.0)（协议 v4，无新增 Windows 安装包）；现有 `v0.2.0` 客户端可直接通过协议 v4 mTLS 接入 Central `v0.3.0`。
+> **版本区分（`v0.3.1` Linux 镜像 vs. `v0.2.0` Windows 桌面端）：**
+> - **DiagSpan Central（`v0.3.1`，Linux 容器镜像）：** Docker Hub `yufeiyohi/diagspan-central:0.3.1` 与外置 MySQL 8.4 Compose 部署包 `DiagSpan-Central-0.3.1-compose.tar.gz`（GitHub Release [`v0.3.1`](https://github.com/yufeiyohi/diagspan/releases/tag/v0.3.1)）。部署步骤见 [deploy/central/hub/README.zh-CN.md](deploy/central/hub/README.zh-CN.md)；从 `0.3.0` 执行单服务外置 MySQL 离线升级与回滚见 [deploy/central/update/README.zh-CN.md](deploy/central/update/README.zh-CN.md)。
+> - **Windows 桌面程序（`v0.2.0`，未变更，仍为 Latest）：** `DiagSpan.Server.exe` 与 `DiagSpan.Client.exe` 保持 [`v0.2.0`](https://github.com/yufeiyohi/diagspan/releases/tag/v0.2.0)（协议 v4，保持 **Latest**，无新增 Windows 安装包）；现有 `v0.2.0` 客户端可直接通过协议 v4 mTLS 接入 Central `v0.3.1`。
 
 DiagSpan 用两个 Windows 桌面程序完成经用户授权的只读诊断。支持人员可以同时查看多台已批准设备的系统概览。用户主动发起连接，并可随时取消申请或断开连接。两端都不依赖外部 AI 服务。
 
@@ -109,7 +109,8 @@ dotnet test tests/DiagSpan.Core.Tests/DiagSpan.Core.Tests.csproj -c Release
 核心测试使用回环网络、进程内临时自签身份、临时 SQLite 库和合成数据，无需启动桌面程序。打包参数见 [GitHub Actions 工作流](.github/workflows/build-release.yml)。
 
 - 推送到 `main` 或手动触发时，执行扫描、编译、测试并提供临时构建包 `DiagSpan-win-x64` 和构建环境记录 `DiagSpan-dotnet-info`，不发布 Release。
-- 推送 `v主版本.次版本.修订号` 或 `v主版本.次版本.修订号-beta.N`（小写 `-beta.`，`N` 为无前导零的正整数）标签时，完整版本须与 `Directory.Build.props` 大小写一致。检查全部通过后发布两个 EXE 和 SHA-256 清单，不覆盖已有发行版。`v0.2.0` 为正式版并设为 **Latest**；其余 `v0.*` 和全部 `-beta.N` 标签仍按预发布处理。最终发布状态以 [GitHub Releases](https://github.com/yufeiyohi/diagspan/releases) 为准。
+- 对于 Windows 发布工作流（`.github/workflows/build-release.yml`，不含 `v0.3.*`），推送 `v主版本.次版本.修订号` 或 `v主版本.次版本.修订号-beta.N`（小写 `-beta.`，`N` 为无前导零的正整数）标签时，完整版本须与 `Directory.Build.props` 大小写一致。检查全部通过后发布两个 EXE 和 SHA-256 清单，不覆盖已有发行版。Windows `v0.2.0` 保持为正式版并继续作为 **Latest**；其余 Windows `v0.*` 和全部 `-beta.N` 标签仍按预发布处理。
+- 对于 Central（`v0.3.*`，`.github/workflows/central-release.yml`），CI 会先创建 GitHub 预发布（不改动 **Latest**）；`v0.3.1` 在 CI 完成后显式提升为常规正式发布，同时 Windows `v0.2.0` 仍保持 **Latest**。最终发布状态以 [GitHub Releases](https://github.com/yufeiyohi/diagspan/releases) 为准。
 
 ## 许可证
 

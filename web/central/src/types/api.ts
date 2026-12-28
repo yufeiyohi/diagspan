@@ -13,7 +13,8 @@ export type WorkspaceSection =
   | 'mcp'
   | 'admin-mcp'
   | 'admin-history'
-  | 'admin-audit';
+  | 'admin-audit'
+  | 'admin-settings';
 
 export type HistoryRetentionMode = 'off' | 'latest' | 'timeline';
 
@@ -499,6 +500,74 @@ export interface AdminAuditPageResponse {
   nextOffset: number | null;
 }
 
+export interface SystemRuntimeSettingsDto {
+  sessionTimeoutMinutes: number;
+  loginPermitLimit: number;
+  loginWindowSeconds: number;
+  actionTimeoutSeconds: number;
+  actionCooldownMs: number;
+}
+
+export interface SystemDeviceSettingsDto {
+  enabled: boolean;
+  approvalTimeoutSeconds: number;
+  sessionLifetimeMinutes: number;
+  disconnectGraceSeconds: number;
+}
+
+export interface SystemLdapSettingsDto {
+  enabled: boolean;
+  serverUrl: string;
+  searchBaseDn: string;
+  bindDn: string;
+  userPrincipalDomain: string;
+  userFilterAttribute: string;
+  timeoutSeconds: number;
+  adminGroups: string[];
+  leadGroups: string[];
+  engineerGroups: string[];
+  viewerGroups: string[];
+  hasBindPassword: boolean;
+}
+
+export interface AdminSystemSettingsResponse {
+  revision: number;
+  canEditLdap: boolean;
+  deviceRunning: boolean;
+  deviceRestartRequired: boolean;
+  runtime: SystemRuntimeSettingsDto;
+  device: SystemDeviceSettingsDto;
+  ldap: SystemLdapSettingsDto;
+}
+
+export interface SystemLdapSettingsUpdateInput {
+  enabled: boolean;
+  serverUrl: string;
+  searchBaseDn: string;
+  bindDn: string;
+  userPrincipalDomain: string;
+  userFilterAttribute: string;
+  timeoutSeconds: number;
+  adminGroups: string[];
+  leadGroups: string[];
+  engineerGroups: string[];
+  viewerGroups: string[];
+  bindPassword?: string;
+  clearBindPassword?: boolean;
+}
+
+export type UpdateAdminSystemSettingsRequest =
+  | {
+      revision: number;
+      reset: true;
+    }
+  | {
+      revision: number;
+      runtime?: SystemRuntimeSettingsDto;
+      device?: SystemDeviceSettingsDto;
+      ldap?: SystemLdapSettingsUpdateInput;
+    };
+
 export type ApiErrorCode =
   | 'bad_request'
   | 'unauthorized'
@@ -567,5 +636,9 @@ export interface DiagSpanApiClient {
   updateAdminHistoryUser(userId: string, payload: UpdateAdminHistoryUserRequest): Promise<void>;
   runAdminHistoryCleanup(): Promise<HistoryCleanupResultDto>;
   getAdminAudit(params?: AdminAuditQueryParams): Promise<AdminAuditPageResponse>;
+  getAdminSystemSettings(): Promise<AdminSystemSettingsResponse>;
+  updateAdminSystemSettings(
+    payload: UpdateAdminSystemSettingsRequest
+  ): Promise<AdminSystemSettingsResponse>;
   clearCsrfToken(): void;
 }
