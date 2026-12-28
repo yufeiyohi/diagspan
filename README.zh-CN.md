@@ -1,6 +1,10 @@
 # DiagSpan · 诊桥
 
-[English](README.md) · [下载发行版](https://github.com/yufeiyohi/diagspan/releases) · [查看构建](https://github.com/yufeiyohi/diagspan/actions/workflows/build-release.yml)
+[English](README.md) · [下载发行版](https://github.com/yufeiyohi/diagspan/releases) · [查看构建](https://github.com/yufeiyohi/diagspan/actions/workflows/build-release.yml) · [Central Linux v0.3.0 部署指南](deploy/central/hub/README.zh-CN.md)
+
+> **版本区分（`v0.3.0` Linux 镜像 vs. `v0.2.0` Windows 桌面端）：**
+> - **DiagSpan Central（`v0.3.0`，新增 Linux 容器镜像）：** Docker Hub `yufeiyohi/diagspan-central:0.3.0` 与外置 MySQL 8.4 Compose 部署包 `DiagSpan-Central-0.3.0-compose.tar.gz`（GitHub Release [`v0.3.0`](https://github.com/yufeiyohi/diagspan/releases/tag/v0.3.0)）。部署步骤见 [deploy/central/hub/README.zh-CN.md](deploy/central/hub/README.zh-CN.md)。
+> - **Windows 桌面程序（`v0.2.0`，未变更）：** `DiagSpan.Server.exe` 与 `DiagSpan.Client.exe` 保持 [`v0.2.0`](https://github.com/yufeiyohi/diagspan/releases/tag/v0.2.0)（协议 v4，无新增 Windows 安装包）；现有 `v0.2.0` 客户端可直接通过协议 v4 mTLS 接入 Central `v0.3.0`。
 
 DiagSpan 用两个 Windows 桌面程序完成经用户授权的只读诊断。支持人员可以同时查看多台已批准设备的系统概览。用户主动发起连接，并可随时取消申请或断开连接。两端都不依赖外部 AI 服务。
 

@@ -1,0 +1,629 @@
+name: Central CI and release
+
+on:
+  push:
+    branches: [main, feature/central-030]
+    tags: ['v0.3.*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Scan history for secrets
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/scan.tgz" https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/scan.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/scan.tgz" -C "$RUNNER_TEMP" gitleaks
+          "$RUNNER_TEMP/gitleaks" git --redact --no-banner .
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.405'
+
+      - name: Verify .NET SDK
+        run: |
+          set -euo pipefail
+          expected_sdk="$(jq -er '.sdk.version' global.json)"
+          actual_sdk="$(dotnet --version | tr -d '\r\n')"
+          echo "Resolved .NET SDK: $actual_sdk (global.json: $expected_sdk)"
+          if [[ "$actual_sdk" != "$expected_sdk" ]]; then
+            echo "::error::Expected .NET SDK $expected_sdk, got $actual_sdk"
+            exit 1
+          fi
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '22'
+
+      - name: Check csproj, web package, and tag semver
+        id: version
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import json
+          import os
+          import re
+          import xml.etree.ElementTree as ET
+
+          tree = ET.parse("src/DiagSpan.Central/DiagSpan.Central.csproj")
+          root = tree.getroot()
+
+          def read_prop(name: str) -> str:
+              values = [
+                  el.text.strip()
+                  for el in root.findall(f".//PropertyGroup/{name}")
+                  if el.text and el.text.strip()
+              ]
+              if len(values) != 1:
+                  raise SystemExit(
+                      f"Expected exactly one non-empty <{name}> in DiagSpan.Central.csproj, found {len(values)}"
+                  )
+              return values[0]
+
+          version = read_prop("Version")
+          asm_version = read_prop("AssemblyVersion")
+          file_version = read_prop("FileVersion")
+          info_version = read_prop("InformationalVersion")
+
+          if not re.fullmatch(r"0\.3\.(?:0|[1-9][0-9]*)", version):
+              raise SystemExit(f"Central Version '{version}' must match numeric 0.3.x semver")
+
+          expected_four_part = f"{version}.0"
+          if (
+              asm_version != expected_four_part
+              or file_version != expected_four_part
+              or info_version != version
+          ):
+              raise SystemExit(
+                  f"Inconsistent csproj version metadata: Version={version}, "
+                  f"AssemblyVersion={asm_version}, FileVersion={file_version}, "
+                  f"InformationalVersion={info_version}"
+              )
+
+          with open("web/central/package.json", "r", encoding="utf-8") as fh:
+              pkg = json.load(fh)
+          web_version = pkg.get("version")
+          if web_version != version:
+              raise SystemExit(
+                  f"web/central/package.json version '{web_version}' != csproj Version '{version}'"
+              )
+
+          ref_type = os.environ.get("GITHUB_REF_TYPE", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          if ref_type == "tag":
+              expected_tag = f"v{version}"
+              if ref_name != expected_tag:
+                  raise SystemExit(f"Tag '{ref_name}' does not match expected '{expected_tag}'")
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_fh:
+              env_fh.write(f"CENTRAL_VERSION={version}\n")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out_fh:
+              out_fh.write(f"version={version}\n")
+
+          print(f"Verified Central version: {version}")
+          PY
+
+      - name: Run Core and Central tests (.NET Release, sequential)
+        run: |
+          set -euo pipefail
+          dotnet test tests/DiagSpan.Core.Tests/DiagSpan.Core.Tests.csproj -c Release --nologo --logger 'trx;LogFileName=core.trx' --results-directory TestResults
+          dotnet test tests/DiagSpan.Central.Tests/DiagSpan.Central.Tests.csproj -c Release --nologo --logger 'trx;LogFileName=central.trx' --results-directory TestResults
+          python3 -B - <<'PY'
+          import xml.etree.ElementTree as ET
+
+          for name in ("core.trx", "central.trx"):
+              root = ET.parse(f"TestResults/{name}").getroot()
+              counters = root.find(".//{*}ResultSummary/{*}Counters")
+              if counters is None:
+                  raise SystemExit(f"Missing Counters in TestResults/{name}")
+              total = int(counters.attrib.get("total", "0"))
+              passed = int(counters.attrib.get("passed", "0"))
+              failed = int(counters.attrib.get("failed", "0"))
+              print(f"{name}: total={total}, passed={passed}, failed={failed}")
+              if total < 1 or passed != total or failed != 0:
+                  raise SystemExit(
+                      f"Unexpected test counters in {name}: total={total}, passed={passed}, failed={failed}"
+                  )
+          PY
+
+      - name: Install, test, and build Central Web UI
+        working-directory: web/central
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+          npm test -- --maxWorkers=1 --no-file-parallelism
+          npm run build
+
+      - name: Run pilot and hub packaging tests
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest discover -s deploy/central/pilot
+          bash deploy/central/hub/test_package.sh
+
+      - name: Build Docker image (linux/amd64)
+        run: |
+          set -euo pipefail
+          image_ref="yufeiyohi/diagspan-central:${CENTRAL_VERSION}"
+          source_url="https://github.com/${GITHUB_REPOSITORY}"
+          docker build \
+            --platform linux/amd64 \
+            -f deploy/central/Dockerfile \
+            --label "org.opencontainers.image.version=${CENTRAL_VERSION}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.source=${source_url}" \
+            -t "$image_ref" \
+            .
+
+      - name: Verify non-root image and run web smoke test
+        run: |
+          set -euo pipefail
+          image_ref="yufeiyohi/diagspan-central:${CENTRAL_VERSION}"
+          source_url="https://github.com/${GITHUB_REPOSITORY}"
+
+          image_json="$(docker image inspect "$image_ref")"
+          jq -e \
+            --arg ver "$CENTRAL_VERSION" \
+            --arg rev "$GITHUB_SHA" \
+            --arg src "$source_url" \
+            '
+              length == 1
+              and .[0].Os == "linux"
+              and .[0].Architecture == "amd64"
+              and (.[0].Config.User | type == "string" and length > 0 and . != "root" and . != "0" and (startswith("0:") | not))
+              and .[0].Config.Labels["org.opencontainers.image.version"] == $ver
+              and .[0].Config.Labels["org.opencontainers.image.revision"] == $rev
+              and .[0].Config.Labels["org.opencontainers.image.source"] == $src
+            ' <<< "$image_json" > /dev/null
+
+          runtime_uid="$(docker run --rm --entrypoint id "$image_ref" -u | tr -d '\r\n')"
+          if [[ ! "$runtime_uid" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Container must run as a non-root UID, got '$runtime_uid'"
+            exit 1
+          fi
+          echo "Verified non-root container UID: $runtime_uid"
+
+          container_name="diagspan-central-smoke"
+          smoke_ok=false
+          cleanup() {
+            if [[ "$smoke_ok" != "true" ]]; then
+              docker logs "$container_name" 2>&1 || true
+            fi
+            docker rm -f "$container_name" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          docker run -d \
+            --name "$container_name" \
+            -p 127.0.0.1:18080:8080 \
+            -e ASPNETCORE_ENVIRONMENT=Testing \
+            -e Central__Storage__UseInMemoryForTesting=true \
+            "$image_ref" >/dev/null
+
+          ready=false
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/health/live | jq -e '.status == "healthy"' >/dev/null 2>&1; then
+              ready=true
+              break
+            fi
+            sleep 1
+          done
+          if [[ "$ready" != "true" ]]; then
+            echo "::error::Central container failed /health/live readiness check"
+            exit 1
+          fi
+
+          curl -fsS http://127.0.0.1:18080/health | jq -e '.status == "healthy"' >/dev/null
+          index_html="$(curl -fsS http://127.0.0.1:18080/)"
+          grep -q '<div id="app"></div>' <<< "$index_html"
+          grep -q 'DiagSpan Central' <<< "$index_html"
+
+          me_status="$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/me)"
+          if [[ "$me_status" != "401" ]]; then
+            echo "::error::Expected HTTP 401 from /api/me without auth, got $me_status"
+            exit 1
+          fi
+
+          smoke_ok=true
+          echo "Non-root image and web smoke checks passed"
+
+      - name: Package Compose archive and export Docker image tar
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          mkdir -p dist-central/release dist-central/image
+
+          archive_name="DiagSpan-Central-${CENTRAL_VERSION}-compose.tar.gz"
+          bash deploy/central/hub/package.sh dist-central/release "${CENTRAL_VERSION}"
+          test -s "dist-central/release/${archive_name}"
+          (
+            cd dist-central/release
+            sha256sum "${archive_name}" > SHA256SUMS.txt
+            sha256sum --strict -c SHA256SUMS.txt
+          )
+
+          image_tar="diagspan-central-${CENTRAL_VERSION}-linux-amd64.tar"
+          docker save -o "dist-central/image/${image_tar}" "yufeiyohi/diagspan-central:${CENTRAL_VERSION}"
+          test -s "dist-central/image/${image_tar}"
+          (
+            cd dist-central/image
+            sha256sum "${image_tar}" > IMAGE_SHA256SUMS.txt
+            sha256sum --strict -c IMAGE_SHA256SUMS.txt
+          )
+
+      - name: Upload Docker image artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: DiagSpan-Central-image
+          path: dist-central/image/
+          if-no-files-found: error
+          retention-days: 5
+
+      - name: Upload Compose archive artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: DiagSpan-Central-compose
+          path: dist-central/release/
+          if-no-files-found: error
+          retention-days: 5
+          compression-level: 0
+
+  publish:
+    if: >-
+      github.event_name == 'push' &&
+      !github.event.deleted &&
+      github.repository == 'yufeiyohi/diagspan' &&
+      github.ref_type == 'tag' &&
+      startsWith(github.ref, 'refs/tags/v0.3.') &&
+      needs.build.outputs.version != '' &&
+      github.ref_name == format('v{0}', needs.build.outputs.version)
+    needs: build
+    environment: central-dockerhub
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: central-release-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: DiagSpan-Central-image
+          path: artifacts/image
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: DiagSpan-Central-compose
+          path: artifacts/release
+
+      - name: Verify tag, release absence, and loaded image revision
+        id: preflight
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BUILD_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+
+          if [[ "$GH_REPO" != "yufeiyohi/diagspan" ]]; then
+            echo "::error::Publish is restricted to yufeiyohi/diagspan"
+            exit 1
+          fi
+
+          tag="$GITHUB_REF_NAME"
+          if [[ ! "$tag" =~ ^v0\.3\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Tag '$tag' is not a valid numeric v0.3.x version tag"
+            exit 1
+          fi
+          version="${tag#v}"
+          if [[ "$version" != "$BUILD_VERSION" ]]; then
+            echo "::error::Tag version '$version' does not match build output '$BUILD_VERSION'"
+            exit 1
+          fi
+
+          tag_sha="$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)"
+          if [[ "$tag_sha" != "$GITHUB_SHA" ]]; then
+            echo "::error::Tag '$tag' points to '$tag_sha', expected '$GITHUB_SHA'"
+            exit 1
+          fi
+
+          releases="repos/$GH_REPO/releases"
+          matches="$(gh api --paginate "$releases?per_page=100" | jq -sr --arg tag "$tag" '
+            if length == 0 then error("Empty API response") else
+              .[][] | select(.tag_name == $tag) | .id end')"
+          if [[ -n "$matches" ]]; then
+            echo "::error::A GitHub release or draft already exists for $tag"
+            exit 1
+          fi
+
+          archive_name="DiagSpan-Central-${version}-compose.tar.gz"
+          (
+            cd artifacts/release
+            test -f "$archive_name" -a -s "$archive_name"
+            test -f SHA256SUMS.txt -a -s SHA256SUMS.txt
+            tr -d '\r' < SHA256SUMS.txt | sha256sum --strict -c -
+            expected_lines="$(tr -d '\r' < SHA256SUMS.txt | wc -l)"
+            actual_entry="$(tr -d '\r' < SHA256SUMS.txt)"
+            if [[ "$expected_lines" -ne 1 ]] || [[ ! "$actual_entry" =~ ^[0-9a-f]{64}\ \  ]] || [[ "${actual_entry#*  }" != "$archive_name" ]]; then
+              echo "::error::SHA256SUMS.txt does not match expected archive '$archive_name'"
+              exit 1
+            fi
+          )
+
+          image_tar="diagspan-central-${version}-linux-amd64.tar"
+          (
+            cd artifacts/image
+            test -f "$image_tar" -a -s "$image_tar"
+            test -f IMAGE_SHA256SUMS.txt -a -s IMAGE_SHA256SUMS.txt
+            tr -d '\r' < IMAGE_SHA256SUMS.txt | sha256sum --strict -c -
+          )
+
+          docker load -i "artifacts/image/${image_tar}"
+
+          image_ref="yufeiyohi/diagspan-central:${version}"
+          image_json="$(docker image inspect "$image_ref")"
+          jq -e \
+            --arg ver "$version" \
+            --arg rev "$GITHUB_SHA" \
+            --arg src "https://github.com/yufeiyohi/diagspan" \
+            '
+              length == 1
+              and .[0].Os == "linux"
+              and .[0].Architecture == "amd64"
+              and (.[0].Config.User | type == "string" and length > 0 and . != "root" and . != "0" and (startswith("0:") | not))
+              and .[0].Config.Labels["org.opencontainers.image.version"] == $ver
+              and .[0].Config.Labels["org.opencontainers.image.revision"] == $rev
+              and .[0].Config.Labels["org.opencontainers.image.source"] == $src
+            ' <<< "$image_json" > /dev/null
+
+          {
+            echo "version=${version}"
+            echo "tag=${tag}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Preflight verified tag ${tag} (${GITHUB_SHA}) and loaded image ${image_ref}"
+
+      - name: Check Hub tag absence, push numeric tag, and verify remote digest
+        id: docker_push
+        env:
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          CENTRAL_VERSION: ${{ steps.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+
+          if [[ -z "${DOCKERHUB_TOKEN}" ]]; then
+            echo "::error::DOCKERHUB_TOKEN secret is not configured"
+            exit 1
+          fi
+          if [[ ! "${CENTRAL_VERSION}" =~ ^0\.3\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Refusing to push non-numeric tag '${CENTRAL_VERSION}'"
+            exit 1
+          fi
+
+          DOCKER_CONFIG="$(mktemp -d "${RUNNER_TEMP}/docker-config.XXXXXX")"
+          chmod 700 "$DOCKER_CONFIG"
+          export DOCKER_CONFIG
+          cleanup() {
+            docker logout >/dev/null 2>&1 || true
+            rm -rf "$DOCKER_CONFIG"
+          }
+          trap cleanup EXIT
+
+          hub_registry_check() {
+            env -u DOCKERHUB_TOKEN python3 -B - "$@" <<'PY'
+          import json
+          import re
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          repo = "yufeiyohi/diagspan-central"
+          accept = ", ".join([
+              "application/vnd.oci.image.index.v1+json",
+              "application/vnd.docker.distribution.manifest.list.v2+json",
+              "application/vnd.oci.image.manifest.v1+json",
+              "application/vnd.docker.distribution.manifest.v2+json",
+          ])
+          mode, version = sys.argv[1], sys.argv[2]
+
+          token_url = (
+              "https://auth.docker.io/token?"
+              + urllib.parse.urlencode({"service": "registry.docker.io", "scope": f"repository:{repo}:pull"})
+          )
+          try:
+              with urllib.request.urlopen(token_url, timeout=30) as resp:
+                  if resp.status != 200:
+                      raise SystemExit(f"Registry token request failed with HTTP {resp.status}")
+                  token_data = json.loads(resp.read().decode("utf-8"))
+          except urllib.error.HTTPError as exc:
+              raise SystemExit(f"Registry token request failed with HTTP {exc.code}") from None
+          except Exception as exc:
+              raise SystemExit(f"Registry token request failed: {type(exc).__name__}") from None
+
+          bearer = token_data.get("token") or token_data.get("access_token")
+          if not isinstance(bearer, str) or not bearer:
+              raise SystemExit("Registry token response missing token")
+
+          headers = {"Authorization": f"Bearer {bearer}", "Accept": accept}
+
+          if mode == "absent":
+              req = urllib.request.Request(
+                  f"https://registry-1.docker.io/v2/{repo}/manifests/{version}",
+                  method="GET",
+                  headers=headers,
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      raise SystemExit(
+                          f"Docker Hub tag {repo}:{version} already exists (HTTP {resp.status}); refusing to overwrite"
+                      )
+              except urllib.error.HTTPError as exc:
+                  if exc.code != 404:
+                      raise SystemExit(f"Docker Hub tag lookup failed with HTTP {exc.code}; failing closed") from None
+                  try:
+                      body = json.loads(exc.read().decode("utf-8"))
+                  except Exception:
+                      raise SystemExit("Docker Hub tag lookup returned non-JSON 404; failing closed") from None
+                  codes = {e.get("code") for e in body.get("errors", []) if isinstance(e, dict)}
+                  if not (codes & {"MANIFEST_UNKNOWN", "NAME_UNKNOWN"}):
+                      raise SystemExit(
+                          f"Docker Hub 404 had unexpected error codes {sorted(c for c in codes if c)}; failing closed"
+                      ) from None
+                  print(f"Confirmed Docker Hub tag {repo}:{version} does not exist")
+              except Exception as exc:
+                  raise SystemExit(f"Docker Hub tag lookup failed: {type(exc).__name__}; failing closed") from None
+          elif mode == "verify":
+              expected = sys.argv[3]
+              if not re.fullmatch(r"sha256:[0-9a-f]{64}", expected):
+                  raise SystemExit(f"Invalid expected digest: '{expected}'")
+              for ref in (version, expected):
+                  req = urllib.request.Request(
+                      f"https://registry-1.docker.io/v2/{repo}/manifests/{ref}",
+                      method="HEAD",
+                      headers=headers,
+                  )
+                  try:
+                      with urllib.request.urlopen(req, timeout=30) as resp:
+                          if resp.status != 200:
+                              raise SystemExit(f"Remote HEAD {ref} returned HTTP {resp.status}")
+                          remote = (resp.headers.get("Docker-Content-Digest") or "").strip()
+                  except urllib.error.HTTPError as exc:
+                      raise SystemExit(f"Remote HEAD {ref} failed with HTTP {exc.code}") from None
+                  except Exception as exc:
+                      raise SystemExit(f"Remote HEAD {ref} failed: {type(exc).__name__}") from None
+                  if remote != expected:
+                      raise SystemExit(f"Remote digest mismatch for {ref}: expected {expected}, got '{remote}'")
+              print(f"Verified remote digest: {repo}@{expected}")
+          else:
+              raise SystemExit(f"Unknown mode: {mode}")
+          PY
+          }
+
+          # Fail closed if Docker Hub tag already exists or lookup fails.
+          hub_registry_check absent "${CENTRAL_VERSION}"
+
+          image_ref="yufeiyohi/diagspan-central:${CENTRAL_VERSION}"
+          push_log="$RUNNER_TEMP/docker-push-${CENTRAL_VERSION}.log"
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login -u yufeiyohi --password-stdin
+          docker push "$image_ref" | tee "$push_log"
+          docker logout
+
+          escaped_version="${CENTRAL_VERSION//./\\.}"
+          digest_lines="$(tr -d '\r' < "$push_log" | grep -E "^${escaped_version}: digest: sha256:[0-9a-f]{64} size: [0-9]+$" || true)"
+          if [[ -z "$digest_lines" ]] || [[ "$(printf '%s\n' "$digest_lines" | wc -l)" -ne 1 ]]; then
+            echo "::error::Could not extract unique digest line for tag '${CENTRAL_VERSION}' from docker push output"
+            exit 1
+          fi
+          pushed_digest="$(awk '{print $3}' <<< "$digest_lines")"
+          if [[ ! "$pushed_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Invalid pushed digest '$pushed_digest'"
+            exit 1
+          fi
+
+          hub_registry_check verify "${CENTRAL_VERSION}" "$pushed_digest"
+          echo "digest=${pushed_digest}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub prerelease
+        working-directory: artifacts/release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CENTRAL_VERSION: ${{ steps.preflight.outputs.version }}
+          CENTRAL_TAG: ${{ steps.preflight.outputs.tag }}
+          IMAGE_DIGEST: ${{ steps.docker_push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+
+          if [[ ! "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Invalid verified image digest '$IMAGE_DIGEST'"
+            exit 1
+          fi
+
+          if [[ "$(gh api "repos/$GH_REPO/commits/$CENTRAL_TAG" --jq .sha)" != "$GITHUB_SHA" ]]; then
+            echo "::error::Tag '$CENTRAL_TAG' no longer points to '$GITHUB_SHA'"
+            exit 1
+          fi
+
+          releases="repos/$GH_REPO/releases"
+          matches="$(gh api --paginate "$releases?per_page=100" | jq -sr --arg tag "$CENTRAL_TAG" '
+            if length == 0 then error("Empty API response") else
+              .[][] | select(.tag_name == $tag) | .id end')"
+          if [[ -n "$matches" ]]; then
+            echo "::error::A GitHub release or draft already exists for $CENTRAL_TAG"
+            exit 1
+          fi
+
+          archive_name="DiagSpan-Central-${CENTRAL_VERSION}-compose.tar.gz"
+          tr -d '\r' < SHA256SUMS.txt | sha256sum --strict -c -
+
+          notes_file="$RUNNER_TEMP/central-release-notes.md"
+          ARCHIVE_NAME="$archive_name" NOTES_FILE="$notes_file" python3 -B - <<'PY'
+          import os
+
+          tag = os.environ["CENTRAL_TAG"]
+          version = os.environ["CENTRAL_VERSION"]
+          digest = os.environ["IMAGE_DIGEST"]
+          archive = os.environ["ARCHIVE_NAME"]
+          sha = os.environ["GITHUB_SHA"]
+          guide_url = f"https://github.com/yufeiyohi/diagspan/blob/{tag}/deploy/central/hub/README.zh-CN.md"
+
+          notes = (
+              f"DiagSpan Central `{tag}` Linux `amd64` Docker prerelease.\n\n"
+              f"- **Docker Hub image:** `yufeiyohi/diagspan-central:{version}`\n"
+              f"- **Verified digest:** `{digest}`\n"
+              f"- **Pull by tag:**\n"
+              f"  ```bash\n"
+              f"  docker pull yufeiyohi/diagspan-central:{version}\n"
+              f"  ```\n"
+              f"- **Pull by immutable digest (recommended):**\n"
+              f"  ```bash\n"
+              f"  docker pull yufeiyohi/diagspan-central@{digest}\n"
+              f"  ```\n"
+              f"- **Compose archive:** `{archive}` (verify integrity with `sha256sum -c SHA256SUMS.txt`)\n"
+              f"- **中文部署指南 (Chinese deployment guide):** [deploy/central/hub/README.zh-CN.md]({guide_url})\n"
+              f"- **Windows desktop builds unchanged:** Windows `v0.2.0` (`DiagSpan.Client.exe` and `DiagSpan.Server.exe`) is unchanged. "
+              f"Continue using [`v0.2.0`](https://github.com/yufeiyohi/diagspan/releases/tag/v0.2.0) for Windows endpoints and standalone servers.\n\n"
+              f"Commit: `{sha}`\n"
+          )
+
+          with open(os.environ["NOTES_FILE"], "w", encoding="utf-8") as fh:
+              fh.write(notes)
+          PY
+
+          gh release create "$CENTRAL_TAG" \
+            --repo "$GH_REPO" \
+            --verify-tag \
+            --prerelease \
+            --title "DiagSpan Central ${CENTRAL_TAG}" \
+            --notes-file "$notes_file" \
+            "$archive_name" \
+            SHA256SUMS.txt
+
+          gh api "repos/$GH_REPO/releases/tags/$CENTRAL_TAG" | jq -er \
+            --arg tag "$CENTRAL_TAG" \
+            --arg archive "$archive_name" \
+            '
+              select(
+                .tag_name == $tag
+                and .prerelease == true
+                and .draft == false
+                and (.assets | length == 2)
+                and any(.assets[]; .name == $archive and .state == "uploaded")
+                and any(.assets[]; .name == "SHA256SUMS.txt" and .state == "uploaded")
+              ) | .html_url
+            '

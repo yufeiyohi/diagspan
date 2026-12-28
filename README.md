@@ -1,6 +1,10 @@
 # DiagSpan · 诊桥
 
-[简体中文](README.zh-CN.md) · [Releases](https://github.com/yufeiyohi/diagspan/releases) · [Builds](https://github.com/yufeiyohi/diagspan/actions/workflows/build-release.yml)
+[简体中文](README.zh-CN.md) · [Releases](https://github.com/yufeiyohi/diagspan/releases) · [Builds](https://github.com/yufeiyohi/diagspan/actions/workflows/build-release.yml) · [Central Linux v0.3.0 Quickstart (中文)](deploy/central/hub/README.zh-CN.md)
+
+> **Release channels (`v0.3.0` Linux Central vs. `v0.2.0` Windows desktop):**
+> - **DiagSpan Central (`v0.3.0`, new Linux container image):** Docker Hub `yufeiyohi/diagspan-central:0.3.0` and Compose bundle `DiagSpan-Central-0.3.0-compose.tar.gz` (GitHub Release [`v0.3.0`](https://github.com/yufeiyohi/diagspan/releases/tag/v0.3.0), external MySQL 8.4). See [deploy/central/hub/README.zh-CN.md](deploy/central/hub/README.zh-CN.md).
+> - **Windows desktop apps (`v0.2.0`, unchanged):** `DiagSpan.Server.exe` and `DiagSpan.Client.exe` remain at [`v0.2.0`](https://github.com/yufeiyohi/diagspan/releases/tag/v0.2.0) (Protocol v4); `v0.2.0` `DiagSpan.Client.exe` connects to Central `v0.3.0` over Protocol v4 mTLS.
 
 DiagSpan is a pair of Windows desktop apps for **consent-based, read-only diagnostics**. A support operator can view a basic system overview from multiple approved devices. A user initiates the connection and can cancel or disconnect at any time. Neither app needs an external AI service.
 

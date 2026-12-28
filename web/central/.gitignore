@@ -1,0 +1,21 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Caches & test coverage
+.vite/
+.vitest/
+.cache/
+.eslintcache
+coverage/
+*.tsbuildinfo
+*.log
+npm-debug.log*
+.DS_Store

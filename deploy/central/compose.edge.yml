@@ -1,0 +1,54 @@
+# Optional single-port HTTPS + Windows v4 mTLS edge overlay (requires Docker Compose >= 2.24.4 for !reset).
+# Removes ALL published ports from `central` (8080 and 8443) and publishes ONLY 127.0.0.1:443 by default.
+#
+# Usage (bundled MySQL + v4 mTLS + single-port edge):
+#   docker compose -f compose.yml -f compose.mtls.override.yml -f compose.edge.yml --env-file .env up -d --build
+# Usage (external MySQL + v4 mTLS + single-port edge):
+#   docker compose -f compose.external-mysql.yml -f compose.mtls.override.yml -f compose.edge.yml --env-file .env up -d --build
+#
+# Before starting:
+#   1. Replace `central.example.test` in edge/nginx.conf with your real DNS name.
+#   2. Place TLS certificate files `fullchain.pem` and `privkey.pem` in CENTRAL_EDGE_CERTS_HOST_DIR.
+#   3. Leave CENTRAL_EDGE_BIND_IP=127.0.0.1 unless intentionally exposing on a specific interface IP.
+services:
+  central:
+    # Compose >= 2.24.4 !reset removes all published host ports (8080 from base, 8443 from mtls override).
+    ports: !reset []
+    environment:
+      # Pin ONLY the exact deterministic edge IPv4 on central_edge and clear any inherited KnownNetworks__0.
+      Central__Proxy__KnownProxies__2: ${CENTRAL_EDGE_IPV4:-172.30.240.2}
+      Central__Proxy__KnownNetworks__0: ""
+    networks:
+      # Mapping merges with base compose networks (central_db_internal, central_egress) without overwriting them,
+      # and pins central to .3 so it does not claim edge's static .2 address when starting before edge.
+      central_edge:
+        ipv4_address: ${CENTRAL_EDGE_CENTRAL_IPV4:-172.30.240.3}
+
+  edge:
+    image: nginx:stable-alpine
+    restart: unless-stopped
+    depends_on:
+      central:
+        condition: service_healthy
+    ports:
+      # Loopback ONLY by default; never automatically exposed publicly.
+      - "${CENTRAL_EDGE_BIND_IP:-127.0.0.1}:${CENTRAL_EDGE_PORT:-443}:443"
+    volumes:
+      - "${CENTRAL_EDGE_NGINX_CONF:-./edge/nginx.conf}:/etc/nginx/nginx.conf:ro"
+      - "${CENTRAL_EDGE_CERTS_HOST_DIR:?Set CENTRAL_EDGE_CERTS_HOST_DIR in .env}:/etc/nginx/certs:ro"
+    networks:
+      central_edge:
+        ipv4_address: ${CENTRAL_EDGE_IPV4:-172.30.240.2}
+    healthcheck:
+      test: ["CMD-SHELL", "test -s /var/run/nginx.pid && kill -0 $(cat /var/run/nginx.pid)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+networks:
+  central_edge:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${CENTRAL_EDGE_SUBNET:-172.30.240.0/29}
