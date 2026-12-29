@@ -1,0 +1,50 @@
+# Whitelist ONLY explicit build inputs for DiagSpan Central + Web UI.
+*
+
+# Required .NET build metadata and solution/projects
+!Directory.Build.props
+!global.json
+!DiagSpan.Central.slnx
+!src/DiagSpan.Core/
+!src/DiagSpan.Core/**
+!src/DiagSpan.Central/
+!src/DiagSpan.Central/**
+
+# Required Central Web UI source
+!web/central/
+!web/central/**
+
+# Recursively exclude secrets, environment files, dependencies, build artifacts, and mocks
+**/.env
+**/.env*
+**/secrets/
+**/*.local.json
+**/*.secrets.json
+**/*.user
+**/*.pfx
+**/*.p12
+**/*.pem
+**/*.key
+**/*.cer
+**/*.crt
+**/*.jks
+**/*.der
+**/*.ppk
+**/*.snk
+**/*.p7b
+**/*.db
+**/*.db-*
+**/*.sqlite*
+**/*.log
+**/*.dmp
+**/node_modules/
+**/bin/
+**/obj/
+**/dist/
+**/artifacts/
+**/TestResults/
+**/coverage/
+**/mock/
+**/mocks/
+**/__mocks__/
+**/*.mock.*

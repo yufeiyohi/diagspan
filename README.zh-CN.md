@@ -1,10 +1,22 @@
 # DiagSpan · 诊桥
 
-[English](README.md) · [下载发行版](https://github.com/yufeiyohi/diagspan/releases) · [查看构建](https://github.com/yufeiyohi/diagspan/actions/workflows/build-release.yml)
+[English](README.md) · [下载发行版](https://github.com/yufeiyohi/diagspan/releases) · [Central 发布工作流](https://github.com/yufeiyohi/diagspan/actions/workflows/central-release.yml) · [Windows 构建](https://github.com/yufeiyohi/diagspan/actions/workflows/build-release.yml) · [Central Linux v0.3.1 部署指南](deploy/central/hub/README.zh-CN.md) · [Central 离线升级手册](deploy/central/update/README.zh-CN.md)
 
-DiagSpan 用两个 Windows 桌面程序完成经用户授权的只读诊断。支持人员可以同时查看多台已批准设备的系统概览。用户主动发起连接，并可随时取消申请或断开连接。两端都不依赖外部 AI 服务。
+DiagSpan 提供两条产品线，用于完成**经用户授权的只读诊断**：**DiagSpan Central**（面向团队的 Linux 集中式 Web 管理与 MCP 服务）和 **DiagSpan Windows 桌面端**（Windows 终端客户端，另提供不依赖 Central 的独立 Windows 服务端作为备选）。连接均由用户主动发起，并可随时取消申请或断开连接；两条产品线都不依赖外部 AI 服务。
 
-**请仅在获准的环境中使用。** 自动构建的 EXE 未做代码签名，自动化测试不能代替 Windows 11 真机验收。本工具不提供远程桌面、命令执行、文件传输或系统修复。
+**请仅在获准的环境中使用。** 本工具不提供远程桌面、命令执行、文件传输或系统修复。CI 自动构建的 Windows 可执行文件未做代码签名，自动化测试不能代替 Windows 11 真机验收。
+
+## 固定版本下载
+
+GitHub 的 `Latest` 指向 Linux Central（[`v0.3.1`](https://github.com/yufeiyohi/diagspan/releases/tag/v0.3.1)）。Windows 桌面端固定发布在 [`v0.2.0`](https://github.com/yufeiyohi/diagspan/releases/tag/v0.2.0)，下载 Windows EXE 时**切勿**使用 `/releases/latest/download`。
+
+| 产品线 | 版本 | 直链下载 | 说明与指南 |
+| --- | --- | --- | --- |
+| **DiagSpan Central**<br>面向团队的 Web 管理与 MCP（Linux `amd64`，外置 MySQL 8.4） | [`v0.3.1`](https://github.com/yufeiyohi/diagspan/releases/tag/v0.3.1)<br>（`Latest`） | **新部署（仅 Compose 配置，不含镜像）：**<br>[`DiagSpan-Central-0.3.1-compose.tar.gz`](https://github.com/yufeiyohi/diagspan/releases/download/v0.3.1/DiagSpan-Central-0.3.1-compose.tar.gz) · [`SHA256SUMS.txt`](https://github.com/yufeiyohi/diagspan/releases/download/v0.3.1/SHA256SUMS.txt)<br>**离线升级（仅限从 `v0.3.0` 升级）：**<br>[`diagspan-update-0.3.1.run`](https://github.com/yufeiyohi/diagspan/releases/download/v0.3.1/diagspan-update-0.3.1.run) · [`diagspan-update-0.3.1.run.sha256`](https://github.com/yufeiyohi/diagspan/releases/download/v0.3.1/diagspan-update-0.3.1.run.sha256) | 拉取 `yufeiyohi/diagspan-central:0.3.1`，支持 Windows `v0.2.0` `DiagSpan.Client.exe`（协议 v4 mTLS）接入；`SHA256SUMS.txt` 仅校验 Compose 包。见 [部署指南](deploy/central/hub/README.zh-CN.md) 与 [离线升级手册](deploy/central/update/README.zh-CN.md)。 |
+| **DiagSpan Windows 桌面端**<br>终端客户端与独立 Windows 备选方案（x64） | [`v0.2.0`](https://github.com/yufeiyohi/diagspan/releases/tag/v0.2.0) | [`DiagSpan.Client.exe`](https://github.com/yufeiyohi/diagspan/releases/download/v0.2.0/DiagSpan.Client.exe)<br>[`DiagSpan.Server.exe`](https://github.com/yufeiyohi/diagspan/releases/download/v0.2.0/DiagSpan.Server.exe)<br>[`SHA256SUMS.txt`](https://github.com/yufeiyohi/diagspan/releases/download/v0.2.0/SHA256SUMS.txt) | `DiagSpan.Client.exe` 可连 Central `v0.3.1` 或独立 `DiagSpan.Server.exe`（无需 Central 直接在 Windows 上查看已批准设备）。使用说明见下文。 |
+
+- **离线升级限制（`diagspan-update-0.3.1.run`）：** **仅适用**于 Linux `amd64` 上从 `v0.3.0` 升级/回滚且采用**外置 MySQL、单 `central` 服务、既有独立反向代理**的部署；运行前务必通过**独立可信渠道**核对整包 SHA-256 校验值。
+- **Windows 桌面端说明（`v0.2.0`）：** 下方各节（从“界面预览”到“让 AI 读取一次授权的诊断快照（v0.2.0）”）均针对 `DiagSpan.Client.exe` 与独立 `DiagSpan.Server.exe`。Linux Central 请查看 [deploy/central/hub/README.zh-CN.md](deploy/central/hub/README.zh-CN.md) 与 [deploy/central/update/README.zh-CN.md](deploy/central/update/README.zh-CN.md)。
 
 ## 界面预览
 
@@ -20,7 +32,7 @@ DiagSpan 用两个 Windows 桌面程序完成经用户授权的只读诊断。�
 
 ## 安全首次配对
 
-从同一个发行版下载 Windows x64 服务端和客户端。两个程序均为自包含单文件，无需另装 .NET。可用 `Get-FileHash .\DiagSpan.Client.exe -Algorithm SHA256` 检查客户端，服务端同理，结果与 `SHA256SUMS.txt` 核对。校验值能验证文件完整性，不能代替发布者签名。
+请从上方固定版本 [v0.2.0](https://github.com/yufeiyohi/diagspan/releases/tag/v0.2.0) 发行版下载 Windows x64 服务端和客户端（请勿使用 `/releases/latest/download`，该入口指向 Linux Central）。两个程序均为自包含单文件，无需另装 .NET。可用 `Get-FileHash .\DiagSpan.Client.exe -Algorithm SHA256` 检查客户端，服务端同理，结果与 Windows `v0.2.0` 的 `SHA256SUMS.txt` 核对。校验值能验证文件完整性，不能代替发布者签名。
 
 自 `v0.1.2` 起，DiagSpan 采用**双向 TLS（mTLS）**，两端各自自动生成持久化自签身份，私钥保存在 Windows 当前用户不可导出 CNG 密钥存储中（不落盘裸私钥，不写入系统受信任根证书库），不再使用一次性认证码。
 
@@ -102,10 +114,11 @@ dotnet build DiagSpan.slnx -c Release
 dotnet test tests/DiagSpan.Core.Tests/DiagSpan.Core.Tests.csproj -c Release
 ```
 
-核心测试使用回环网络、进程内临时自签身份、临时 SQLite 库和合成数据，无需启动桌面程序。打包参数见 [GitHub Actions 工作流](.github/workflows/build-release.yml)。
+核心测试使用回环网络、进程内临时自签身份、临时 SQLite 库和合成数据，无需启动桌面程序。Windows 打包参数见 [`.github/workflows/build-release.yml`](.github/workflows/build-release.yml)；Central 发布流程与维护者说明见 [`.github/workflows/central-release.yml`](.github/workflows/central-release.yml) 与 [deploy/central/release/README.zh-CN.md](deploy/central/release/README.zh-CN.md)。
 
-- 推送到 `main` 或手动触发时，执行扫描、编译、测试并提供临时构建包 `DiagSpan-win-x64` 和构建环境记录 `DiagSpan-dotnet-info`，不发布 Release。
-- 推送 `v主版本.次版本.修订号` 或 `v主版本.次版本.修订号-beta.N`（小写 `-beta.`，`N` 为无前导零的正整数）标签时，完整版本须与 `Directory.Build.props` 大小写一致。检查全部通过后发布两个 EXE 和 SHA-256 清单，不覆盖已有发行版。`v0.2.0` 为正式版并设为 **Latest**；其余 `v0.*` 和全部 `-beta.N` 标签仍按预发布处理。最终发布状态以 [GitHub Releases](https://github.com/yufeiyohi/diagspan/releases) 为准。
+- **Central 发布工作流（`.github/workflows/central-release.yml`，`v0.3.*`）：** 仅由推送到 `main`、`feature/central-030` 分支及 `v0.3.*` 标签触发（无手动触发）。分支推送仅执行构建与校验，不发布 Release。经显式批准且版本号匹配的全新 `v0.3.x` 数字标签在 CI 与发布流程成功、核验全部 4 个上传资产后，将自动发布并成为正式的 GitHub `Latest` 发行版（不覆盖已有发行版，而非手动提升），同时 Windows `v0.2.0` 保持独立可用。维护者发布步骤请查阅 [deploy/central/release/README.zh-CN.md](deploy/central/release/README.zh-CN.md)。
+- **Windows 发布工作流（`.github/workflows/build-release.yml`，不含 `v0.3.*`）：** 推送到 `main` 或手动触发时，仅执行扫描、编译、测试并提供临时构建包 `DiagSpan-win-x64` 和构建环境记录 `DiagSpan-dotnet-info`，不发布 Release。推送 `v主版本.次版本.修订号` 或 `v主版本.次版本.修订号-beta.N`（小写 `-beta.`，`N` 为无前导零的正整数）标签时，完整版本须与 `Directory.Build.props` 大小写一致；检查全部通过后发布两个 EXE 和 SHA-256 清单，不覆盖已有发行版。Windows `v0.2.0` 保持为独立可用的固定版本正式发行版；其余 Windows `v0.*` 和全部 `-beta.N` 标签仍按预发布处理。
+- 最终发布状态以 [GitHub Releases](https://github.com/yufeiyohi/diagspan/releases) 为准。
 
 ## 许可证
 

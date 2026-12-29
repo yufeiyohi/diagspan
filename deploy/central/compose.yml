@@ -1,0 +1,84 @@
+services:
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-diagspan_central}
+      MYSQL_USER: ${MYSQL_USER:-diagspan_app}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in .env}
+    volumes:
+      - central_mysql_data:/var/lib/mysql
+    networks:
+      - central_db_internal
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "--silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  central:
+    build:
+      context: ../..
+      dockerfile: deploy/central/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+    ports:
+      # Bind HTTP to loopback ONLY; terminate HTTPS at your reverse proxy.
+      - "127.0.0.1:${CENTRAL_HTTP_PORT:-8080}:8080"
+    environment:
+      LDAPTLS_REQCERT: "demand"
+      LDAPTLS_CACERT: ${CENTRAL_LDAP_TRUSTED_CA_PATH:-/etc/ssl/certs/ca-certificates.crt}
+      Central__Storage__ConnectionString: "Server=mysql;Port=3306;Database=${MYSQL_DATABASE:-diagspan_central};User ID=${MYSQL_USER:-diagspan_app};Password=${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env};SslMode=Preferred;"
+      Central__Storage__InitializeSchemaOnStartup: "true"
+      Central__LocalAdmin__Username: ${CENTRAL_LOCAL_ADMIN_USERNAME:-}
+      Central__LocalAdmin__PasswordHash: ${CENTRAL_LOCAL_ADMIN_PASSWORD_HASH:-}
+      Central__Ldap__Enabled: ${CENTRAL_LDAP_ENABLED:-false}
+      Central__Ldap__ServerUrl: ${CENTRAL_LDAP_SERVER_URL:-}
+      Central__Ldap__SearchBaseDn: ${CENTRAL_LDAP_SEARCH_BASE_DN:-}
+      Central__Ldap__BindDn: ${CENTRAL_LDAP_BIND_DN:-}
+      Central__Ldap__BindPassword: ${CENTRAL_LDAP_BIND_PASSWORD:-}
+      Central__Ldap__UserPrincipalDomain: ${CENTRAL_LDAP_USER_PRINCIPAL_DOMAIN:-}
+      Central__Ldap__UserFilterAttribute: ${CENTRAL_LDAP_USER_FILTER_ATTRIBUTE:-sAMAccountName}
+      Central__Ldap__TrustedCaCertificatePath: ${CENTRAL_LDAP_TRUSTED_CA_PATH:-}
+      Central__Ldap__GroupRoles__AdminGroups__0: ${CENTRAL_LDAP_ADMIN_GROUP_0:-}
+      Central__Ldap__GroupRoles__LeadGroups__0: ${CENTRAL_LDAP_LEAD_GROUP_0:-}
+      Central__Ldap__GroupRoles__EngineerGroups__0: ${CENTRAL_LDAP_ENGINEER_GROUP_0:-}
+      Central__Ldap__GroupRoles__ViewerGroups__0: ${CENTRAL_LDAP_VIEWER_GROUP_0:-}
+      Central__DeviceServer__Enabled: ${CENTRAL_DEVICE_SERVER_ENABLED:-false}
+      Central__DeviceServer__BindAddress: ${CENTRAL_DEVICE_CONTAINER_BIND_ADDRESS:-127.0.0.1}
+      Central__DeviceServer__Port: "8443"
+      Central__DeviceServer__CertificatePath: ${CENTRAL_DEVICE_CERT_PATH:-}
+      Central__DeviceServer__CertificateKeyPath: ${CENTRAL_DEVICE_KEY_PATH:-}
+      Central__DeviceServer__CertificatePassword: ${CENTRAL_DEVICE_CERT_PASSWORD:-}
+      Central__Proxy__TrustForwardedHeaders: "true"
+      Central__Proxy__KnownProxies__0: "127.0.0.1"
+      Central__Proxy__KnownProxies__1: "::1"
+      Central__Proxy__KnownProxies__2: ${CENTRAL_PROXY_KNOWN_PROXY:-}
+      Central__Proxy__KnownNetworks__0: ${CENTRAL_PROXY_KNOWN_NETWORK:-}
+    volumes:
+      - central_dp_keys:/var/lib/diagspan-central/keys
+      # Optional read-only mount for an enterprise LDAPS root CA PEM bundle (set CENTRAL_LDAP_TRUSTED_CA_PATH to the container path):
+      # - ./certs/enterprise-ca.pem:/etc/ssl/certs/diagspan-ldap-ca.pem:ro
+    networks:
+      - central_db_internal
+      - central_egress
+    healthcheck:
+      test: ["CMD", "bash", "-ec", 'exec 3<>/dev/tcp/127.0.0.1/8080 && printf "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3 && head -n 1 <&3 | grep -q "^HTTP/1\.[01] 200 "']
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+networks:
+  central_db_internal:
+    internal: true
+  central_egress:
+    driver: bridge
+
+volumes:
+  central_mysql_data:
+  central_dp_keys:

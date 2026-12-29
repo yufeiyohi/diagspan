@@ -1,0 +1,20 @@
+# Optional override to expose the DiagSpan v4 mTLS device port and mount a persistent server certificate.
+# Host exposure defaults strictly to loopback (127.0.0.1).
+# For deliberate LAN exposure, explicitly set CENTRAL_MTLS_BIND_IP=<exact-lan-interface-ip> in .env.
+#
+# Usage (bundled MySQL):
+#   docker compose -f compose.yml -f compose.mtls.override.yml --env-file .env up -d --build
+# Usage (external MySQL):
+#   docker compose -f compose.external-mysql.yml -f compose.mtls.override.yml --env-file .env up -d --build
+services:
+  central:
+    ports:
+      - "${CENTRAL_MTLS_BIND_IP:-127.0.0.1}:${CENTRAL_MTLS_PORT:-8443}:8443"
+    environment:
+      Central__DeviceServer__Enabled: "true"
+      # Container listens on its container interface solely so Docker's host port publish
+      # (loopback 127.0.0.1 by default) can forward traffic into the container.
+      Central__DeviceServer__BindAddress: "0.0.0.0"
+      Central__DeviceServer__CertificatePath: ${CENTRAL_DEVICE_CERT_PATH:-/var/lib/diagspan-central/certs/server.pfx}
+    volumes:
+      - "${CENTRAL_DEVICE_CERTS_HOST_DIR:?Set CENTRAL_DEVICE_CERTS_HOST_DIR in .env}:/var/lib/diagspan-central/certs:ro"
