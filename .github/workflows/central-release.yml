@@ -146,11 +146,13 @@ jobs:
           npm test -- --maxWorkers=1 --no-file-parallelism
           npm run build
 
-      - name: Run pilot and hub packaging tests
+      - name: Run pilot, hub, updater, and release tests
         run: |
           set -euo pipefail
           python3 -B -m unittest discover -s deploy/central/pilot
           bash deploy/central/hub/test_package.sh
+          python3 -B -m unittest discover -s deploy/central/update -p 'test_*.py'
+          python3 -B -m unittest discover -s deploy/central/release -p 'test_*.py'
 
       - name: Build Docker image (linux/amd64)
         run: |
@@ -238,11 +240,11 @@ jobs:
           smoke_ok=true
           echo "Non-root image and web smoke checks passed"
 
-      - name: Package Compose archive and export Docker image tar
+      - name: Package Compose archive, offline updater, release notes, and export Docker image tar
         run: |
           set -euo pipefail
           export LC_ALL=C
-          mkdir -p dist-central/release dist-central/image
+          mkdir -p dist-central/release dist-central/image dist-central/notes
 
           archive_name="DiagSpan-Central-${CENTRAL_VERSION}-compose.tar.gz"
           bash deploy/central/hub/package.sh dist-central/release "${CENTRAL_VERSION}"
@@ -251,6 +253,61 @@ jobs:
             cd dist-central/release
             sha256sum "${archive_name}" > SHA256SUMS.txt
             sha256sum --strict -c SHA256SUMS.txt
+          )
+
+          policy_json="$(python3 -B deploy/central/release/policy.py --version "${CENTRAL_VERSION}")"
+          upgrade_from="$(jq -er '.from' <<< "$policy_json")"
+          upgrade_to="$(jq -er '.version' <<< "$policy_json")"
+          rollback_ok="$(jq -er 'if .rollback_compatible == true then "true" else error("rollback_compatible must be true") end' <<< "$policy_json")"
+          if [[ "$upgrade_to" != "${CENTRAL_VERSION}" ]] || [[ "$rollback_ok" != "true" ]]; then
+            echo "::error::Invalid upgrade policy resolution for ${CENTRAL_VERSION}"
+            exit 1
+          fi
+
+          run_name="diagspan-update-${CENTRAL_VERSION}.run"
+          run_sha_name="${run_name}.sha256"
+          python3 -B deploy/central/update/package.py \
+            --from-version "${upgrade_from}" \
+            --to-version "${CENTRAL_VERSION}" \
+            --rollback-compatible \
+            --output-dir dist-central/release
+          test -s "dist-central/release/${run_name}"
+          test -s "dist-central/release/${run_sha_name}"
+          (
+            cd dist-central/release
+            sha256sum --strict -c "${run_sha_name}"
+          )
+          bash "dist-central/release/${run_name}" --help >/dev/null
+
+          python3 -B - "${CENTRAL_VERSION}" <<'PY'
+          import os
+          import sys
+
+          version = sys.argv[1]
+          expected = {
+              f"DiagSpan-Central-{version}-compose.tar.gz",
+              "SHA256SUMS.txt",
+              f"diagspan-update-{version}.run",
+              f"diagspan-update-{version}.run.sha256",
+          }
+          actual = set(os.listdir("dist-central/release"))
+          if actual != expected:
+              raise SystemExit(
+                  f"dist-central/release must contain exact 4 assets {sorted(expected)}, got {sorted(actual)}"
+              )
+          PY
+
+          node --experimental-strip-types deploy/central/release/render_notes.mjs \
+            --version "${CENTRAL_VERSION}" \
+            --from-version "${upgrade_from}" \
+            --commit "${GITHUB_SHA}" \
+            --notes-source web/central/src/releaseNotes.ts \
+            --output dist-central/notes/release-notes.template.md
+          test -s dist-central/notes/release-notes.template.md
+          (
+            cd dist-central/notes
+            sha256sum release-notes.template.md > NOTES_SHA256SUMS.txt
+            sha256sum --strict -c NOTES_SHA256SUMS.txt
           )
 
           image_tar="diagspan-central-${CENTRAL_VERSION}-linux-amd64.tar"
@@ -270,14 +327,22 @@ jobs:
           if-no-files-found: error
           retention-days: 5
 
-      - name: Upload Compose archive artifact
+      - name: Upload Central release assets artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: DiagSpan-Central-compose
+          name: DiagSpan-Central-release
           path: dist-central/release/
           if-no-files-found: error
           retention-days: 5
           compression-level: 0
+
+      - name: Upload release notes template artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: DiagSpan-Central-release-notes
+          path: dist-central/notes/
+          if-no-files-found: error
+          retention-days: 5
 
   publish:
     if: >-
@@ -305,18 +370,29 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: DiagSpan-Central-compose
+          name: DiagSpan-Central-release
           path: artifacts/release
 
-      - name: Verify tag, release absence, and loaded image revision
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: DiagSpan-Central-release-notes
+          path: artifacts/notes
+
+      - name: Verify token, tag, release absence, assets, notes, and loaded image
         id: preflight
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           BUILD_VERSION: ${{ needs.build.outputs.version }}
+          HAS_DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN != '' }}
         run: |
           set -euo pipefail
           export LC_ALL=C
+
+          if [[ "${HAS_DOCKERHUB_TOKEN}" != "true" ]]; then
+            echo "::error::Missing required DOCKERHUB_TOKEN secret in environment 'central-dockerhub'; configure DOCKERHUB_TOKEN before publishing."
+            exit 1
+          fi
 
           if [[ "$GH_REPO" != "yufeiyohi/diagspan" ]]; then
             echo "::error::Publish is restricted to yufeiyohi/diagspan"
@@ -349,18 +425,98 @@ jobs:
             exit 1
           fi
 
-          archive_name="DiagSpan-Central-${version}-compose.tar.gz"
+          python3 -B - "$version" "$GITHUB_SHA" <<'PY'
+          import hashlib
+          import os
+          import re
+          import stat
+          import sys
+
+          version, expected_sha = sys.argv[1], sys.argv[2]
+          archive_name = f"DiagSpan-Central-{version}-compose.tar.gz"
+          run_name = f"diagspan-update-{version}.run"
+          run_sha_name = f"{run_name}.sha256"
+
+          def sha256_file(path: str) -> str:
+              h = hashlib.sha256()
+              with open(path, "rb") as fh:
+                  for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          def assert_regular_nonempty(path: str) -> None:
+              st = os.lstat(path)
+              if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+                  raise SystemExit(f"Expected non-empty regular file: {path}")
+
+          def verify_single_checksum(directory: str, sum_file: str, target_file: str) -> None:
+              sum_path = os.path.join(directory, sum_file)
+              target_path = os.path.join(directory, target_file)
+              assert_regular_nonempty(sum_path)
+              assert_regular_nonempty(target_path)
+              with open(sum_path, "r", encoding="utf-8") as fh:
+                  raw = fh.read().replace("\r", "")
+              lines = raw.splitlines()
+              if len(lines) != 1:
+                  raise SystemExit(f"{sum_file} must contain exactly one entry, found {len(lines)}")
+              match = re.fullmatch(r"([0-9a-f]{64})  (.+)", lines[0])
+              if not match or match.group(2) != target_file:
+                  raise SystemExit(f"{sum_file} entry does not match expected target '{target_file}'")
+              actual = sha256_file(target_path)
+              if actual != match.group(1):
+                  raise SystemExit(f"SHA-256 mismatch for {target_file}: expected {match.group(1)}, got {actual}")
+
+          release_dir = "artifacts/release"
+          expected_release_files = {archive_name, "SHA256SUMS.txt", run_name, run_sha_name}
+          actual_release_files = set(os.listdir(release_dir))
+          if actual_release_files != expected_release_files:
+              raise SystemExit(
+                  f"artifacts/release must contain exact 4 assets {sorted(expected_release_files)}, "
+                  f"got {sorted(actual_release_files)}"
+              )
+          verify_single_checksum(release_dir, "SHA256SUMS.txt", archive_name)
+          verify_single_checksum(release_dir, run_sha_name, run_name)
+
+          notes_dir = "artifacts/notes"
+          expected_notes_files = {"release-notes.template.md", "NOTES_SHA256SUMS.txt"}
+          actual_notes_files = set(os.listdir(notes_dir))
+          if actual_notes_files != expected_notes_files:
+              raise SystemExit(
+                  f"artifacts/notes must contain exact files {sorted(expected_notes_files)}, "
+                  f"got {sorted(actual_notes_files)}"
+              )
+          verify_single_checksum(notes_dir, "NOTES_SHA256SUMS.txt", "release-notes.template.md")
+
+          notes_path = os.path.join(notes_dir, "release-notes.template.md")
+          with open(notes_path, "rb") as fh:
+              notes_bytes = fh.read()
+          if len(notes_bytes) > 1024 * 1024 or b"\x00" in notes_bytes:
+              raise SystemExit("release-notes.template.md exceeds size limit or contains NUL bytes")
+          notes_text = notes_bytes.decode("utf-8")
+          for required in (
+              f"v{version}",
+              f"yufeiyohi/diagspan-central:{version}",
+              expected_sha,
+          ):
+              if required not in notes_text:
+                  raise SystemExit(f"release-notes.template.md missing expected token '{required}'")
+          placeholder_count = notes_text.count("__DIAGSPAN_IMAGE_DIGEST__")
+          if placeholder_count != 2:
+              raise SystemExit(
+                  f"release-notes.template.md must contain exactly 2 digest placeholders, found {placeholder_count}"
+              )
+          print("Verified exact 4 release assets and release notes template data")
+          PY
+
+          run_sha_name="diagspan-update-${version}.run.sha256"
           (
             cd artifacts/release
-            test -f "$archive_name" -a -s "$archive_name"
-            test -f SHA256SUMS.txt -a -s SHA256SUMS.txt
             tr -d '\r' < SHA256SUMS.txt | sha256sum --strict -c -
-            expected_lines="$(tr -d '\r' < SHA256SUMS.txt | wc -l)"
-            actual_entry="$(tr -d '\r' < SHA256SUMS.txt)"
-            if [[ "$expected_lines" -ne 1 ]] || [[ ! "$actual_entry" =~ ^[0-9a-f]{64}\ \  ]] || [[ "${actual_entry#*  }" != "$archive_name" ]]; then
-              echo "::error::SHA256SUMS.txt does not match expected archive '$archive_name'"
-              exit 1
-            fi
+            tr -d '\r' < "${run_sha_name}" | sha256sum --strict -c -
+          )
+          (
+            cd artifacts/notes
+            tr -d '\r' < NOTES_SHA256SUMS.txt | sha256sum --strict -c -
           )
 
           image_tar="diagspan-central-${version}-linux-amd64.tar"
@@ -393,7 +549,7 @@ jobs:
             echo "version=${version}"
             echo "tag=${tag}"
           } >> "$GITHUB_OUTPUT"
-          echo "Preflight verified tag ${tag} (${GITHUB_SHA}) and loaded image ${image_ref}"
+          echo "Preflight verified tag ${tag} (${GITHUB_SHA}), exact 4 assets, notes data, and loaded image ${image_ref}"
 
       - name: Check Hub tag absence, push numeric tag, and verify remote digest
         id: docker_push
@@ -405,7 +561,7 @@ jobs:
           export LC_ALL=C
 
           if [[ -z "${DOCKERHUB_TOKEN}" ]]; then
-            echo "::error::DOCKERHUB_TOKEN secret is not configured"
+            echo "::error::Missing required DOCKERHUB_TOKEN secret in environment 'central-dockerhub'; configure DOCKERHUB_TOKEN before publishing."
             exit 1
           fi
           if [[ ! "${CENTRAL_VERSION}" =~ ^0\.3\.(0|[1-9][0-9]*)$ ]]; then
@@ -537,7 +693,7 @@ jobs:
           hub_registry_check verify "${CENTRAL_VERSION}" "$pushed_digest"
           echo "digest=${pushed_digest}" >> "$GITHUB_OUTPUT"
 
-      - name: Publish GitHub prerelease
+      - name: Publish GitHub release
         working-directory: artifacts/release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -569,61 +725,170 @@ jobs:
           fi
 
           archive_name="DiagSpan-Central-${CENTRAL_VERSION}-compose.tar.gz"
-          tr -d '\r' < SHA256SUMS.txt | sha256sum --strict -c -
-
-          notes_file="$RUNNER_TEMP/central-release-notes.md"
-          ARCHIVE_NAME="$archive_name" NOTES_FILE="$notes_file" python3 -B - <<'PY'
-          import os
-
-          tag = os.environ["CENTRAL_TAG"]
-          version = os.environ["CENTRAL_VERSION"]
-          digest = os.environ["IMAGE_DIGEST"]
-          archive = os.environ["ARCHIVE_NAME"]
-          sha = os.environ["GITHUB_SHA"]
-          guide_url = f"https://github.com/yufeiyohi/diagspan/blob/{tag}/deploy/central/hub/README.zh-CN.md"
-
-          notes = (
-              f"DiagSpan Central `{tag}` Linux `amd64` Docker prerelease.\n\n"
-              f"- **Docker Hub image:** `yufeiyohi/diagspan-central:{version}`\n"
-              f"- **Verified digest:** `{digest}`\n"
-              f"- **Pull by tag:**\n"
-              f"  ```bash\n"
-              f"  docker pull yufeiyohi/diagspan-central:{version}\n"
-              f"  ```\n"
-              f"- **Pull by immutable digest (recommended):**\n"
-              f"  ```bash\n"
-              f"  docker pull yufeiyohi/diagspan-central@{digest}\n"
-              f"  ```\n"
-              f"- **Compose archive:** `{archive}` (verify integrity with `sha256sum -c SHA256SUMS.txt`)\n"
-              f"- **中文部署指南 (Chinese deployment guide):** [deploy/central/hub/README.zh-CN.md]({guide_url})\n"
-              f"- **Windows desktop builds unchanged:** Windows `v0.2.0` (`DiagSpan.Client.exe` and `DiagSpan.Server.exe`) is unchanged. "
-              f"Continue using [`v0.2.0`](https://github.com/yufeiyohi/diagspan/releases/tag/v0.2.0) for Windows endpoints and standalone servers.\n\n"
-              f"Commit: `{sha}`\n"
+          run_name="diagspan-update-${CENTRAL_VERSION}.run"
+          run_sha_name="${run_name}.sha256"
+          files=(
+            "$archive_name"
+            "SHA256SUMS.txt"
+            "$run_name"
+            "$run_sha_name"
           )
 
-          with open(os.environ["NOTES_FILE"], "w", encoding="utf-8") as fh:
-              fh.write(notes)
+          tr -d '\r' < SHA256SUMS.txt | sha256sum --strict -c -
+          tr -d '\r' < "$run_sha_name" | sha256sum --strict -c -
+          (
+            cd "${GITHUB_WORKSPACE}/artifacts/notes"
+            tr -d '\r' < NOTES_SHA256SUMS.txt | sha256sum --strict -c -
+          )
+
+          create_payload="$RUNNER_TEMP/central-release-create.json"
+          NOTES_TEMPLATE="${GITHUB_WORKSPACE}/artifacts/notes/release-notes.template.md" \
+          CREATE_PAYLOAD="$create_payload" \
+          python3 -B - <<'PY'
+          import json
+          import os
+          import re
+          import stat
+
+          tag = os.environ["CENTRAL_TAG"]
+          digest = os.environ["IMAGE_DIGEST"]
+          sha = os.environ["GITHUB_SHA"]
+          template_path = os.environ["NOTES_TEMPLATE"]
+          payload_path = os.environ["CREATE_PAYLOAD"]
+
+          if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+              raise SystemExit(f"Invalid digest: {digest!r}")
+
+          st = os.lstat(template_path)
+          if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 1024 * 1024:
+              raise SystemExit("Invalid release notes template file")
+
+          with open(template_path, "rb") as fh:
+              raw = fh.read()
+          if b"\x00" in raw:
+              raise SystemExit("Release notes template contains NUL bytes")
+
+          template = raw.decode("utf-8")
+          placeholder = "__DIAGSPAN_IMAGE_DIGEST__"
+          if template.count(placeholder) != 2:
+              raise SystemExit(
+                  f"Expected exactly 2 digest placeholders, found {template.count(placeholder)}"
+              )
+
+          rendered = template.replace(placeholder, digest)
+          if placeholder in rendered:
+              raise SystemExit("Unresolved digest placeholder remained in rendered notes")
+
+          payload = {
+              "tag_name": tag,
+              "target_commitish": sha,
+              "name": f"DiagSpan Central {tag}",
+              "body": rendered,
+              "draft": True,
+              "prerelease": False,
+              "generate_release_notes": False,
+          }
+          with open(payload_path, "w", encoding="utf-8") as fh:
+              json.dump(payload, fh, ensure_ascii=False)
           PY
 
-          gh release create "$CENTRAL_TAG" \
-            --repo "$GH_REPO" \
-            --verify-tag \
-            --prerelease \
-            --title "DiagSpan Central ${CENTRAL_TAG}" \
-            --notes-file "$notes_file" \
-            "$archive_name" \
-            SHA256SUMS.txt
+          rid="$(gh api --method POST "$releases" \
+            --input "$create_payload" \
+            --jq 'select(.draft == true and .prerelease == false) | .id')"
+          if [[ ! "$rid" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Failed to create draft GitHub release for ${CENTRAL_TAG}"
+            exit 1
+          fi
 
-          gh api "repos/$GH_REPO/releases/tags/$CENTRAL_TAG" | jq -er \
+          for file in "${files[@]}"; do
+            curl --fail --silent --show-error --output /dev/null \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H 'Content-Type: application/octet-stream' \
+              --data-binary "@$file" \
+              "https://uploads.github.com/$releases/$rid/assets?name=$file"
+          done
+
+          draft="$(gh api "$releases/$rid")"
+          jq -e \
             --arg tag "$CENTRAL_TAG" \
-            --arg archive "$archive_name" \
+            --argjson id "$rid" \
+            '
+              .id == $id
+              and .tag_name == $tag
+              and .draft == true
+              and .prerelease == false
+              and (.assets | length == 4)
+            ' <<< "$draft" > /dev/null
+
+          for file in "${files[@]}"; do
+            digest="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            size="$(stat -c %s "$file")"
+            jq -e \
+              --arg file "$file" \
+              --arg hash "$digest" \
+              --argjson size "$size" \
+              'any(.assets[]; .name == $file and .state == "uploaded" and .size == $size and .digest == $hash)' \
+              <<< "$draft" > /dev/null
+          done
+
+          if [[ "$(gh api "repos/$GH_REPO/commits/$CENTRAL_TAG" --jq .sha)" != "$GITHUB_SHA" ]]; then
+            echo "::error::Tag '$CENTRAL_TAG' no longer points to '$GITHUB_SHA'"
+            exit 1
+          fi
+
+          gh api --method PATCH "$releases/$rid" \
+            -F draft=false \
+            -F prerelease=false \
+            -f make_latest=true \
+            --silent
+
+          published="$(gh api "repos/$GH_REPO/releases/tags/$CENTRAL_TAG")"
+          published_url="$(jq -er \
+            --arg tag "$CENTRAL_TAG" \
+            --argjson id "$rid" \
             '
               select(
-                .tag_name == $tag
-                and .prerelease == true
+                .id == $id
+                and .tag_name == $tag
                 and .draft == false
-                and (.assets | length == 2)
-                and any(.assets[]; .name == $archive and .state == "uploaded")
-                and any(.assets[]; .name == "SHA256SUMS.txt" and .state == "uploaded")
+                and .prerelease == false
+                and (.assets | length == 4)
               ) | .html_url
-            '
+            ' <<< "$published")"
+
+          for file in "${files[@]}"; do
+            digest="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            size="$(stat -c %s "$file")"
+            jq -e \
+              --arg file "$file" \
+              --arg hash "$digest" \
+              --argjson size "$size" \
+              'any(.assets[]; .name == $file and .state == "uploaded" and .size == $size and .digest == $hash)' \
+              <<< "$published" > /dev/null
+          done
+
+          latest_url=""
+          for _ in 1 2 3 4 5; do
+            latest="$(gh api "repos/$GH_REPO/releases/latest" || true)"
+            if latest_url="$(jq -er \
+              --arg tag "$CENTRAL_TAG" \
+              --argjson id "$rid" \
+              '
+                select(
+                  .id == $id
+                  and .tag_name == $tag
+                  and .draft == false
+                  and .prerelease == false
+                  and (.assets | length == 4)
+                ) | .html_url
+              ' <<< "$latest" 2>/dev/null)"; then
+              break
+            fi
+            sleep 2
+          done
+          if [[ -z "$latest_url" ]]; then
+            echo "::error::repos/$GH_REPO/releases/latest did not resolve to regular release ${CENTRAL_TAG} (id ${rid})"
+            exit 1
+          fi
+          echo "Published regular release: ${published_url}"
+          echo "Verified latest release: ${latest_url}"

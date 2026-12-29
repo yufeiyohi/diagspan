@@ -1,10 +1,11 @@
-# DiagSpan Central `v0.3.1` Linux 容器快速部署指南（外置 MySQL 8.4）
+# DiagSpan Central `v0.3.1` Linux `amd64` 容器快速部署指南（外置 MySQL 8.4）
 
-本部署包对应 **Docker Hub 镜像 `yufeiyohi/diagspan-central:0.3.1`** 与 **GitHub `yufeiyohi/diagspan` Release 标签 `v0.3.1`**，仅拉取预构建 Linux 镜像并连接用户自建的**外置 MySQL 8.4**，无需现场构建镜像。
+DiagSpan Central 是面向团队的集中式 Web 管理与 MCP 服务端，用于经用户授权的只读诊断。本部署包（`DiagSpan-Central-0.3.1-compose.tar.gz`，不含容器镜像）对应 **Docker Hub 镜像 `yufeiyohi/diagspan-central:0.3.1`** 与 GitHub Release [`v0.3.1`](https://github.com/yufeiyohi/diagspan/releases/tag/v0.3.1)（当前 `Latest`），仅拉取预构建 Linux `amd64` 镜像并连接用户自建的**外置 MySQL 8.4**，无需现场构建镜像。
 
-> **版本区分**：`v0.3.1` 仅发布 Linux 服务端镜像与本 Compose 部署包；Windows 客户端（`DiagSpan.Client.exe`）与桌面服务端仍为 **`v0.2.0`**（协议 v4，未变更，仍为 GitHub **Latest**），可直接连接 Central `v0.3.1`。
->
-> **从 `0.3.0` 离线升级与回滚**：若现有环境采用单 `central` 服务 + 外置 MySQL + 既有独立反向代理部署，请参考离线升级与回滚运维手册：[deploy/central/update/README.zh-CN.md](https://github.com/yufeiyohi/diagspan/blob/v0.3.1/deploy/central/update/README.zh-CN.md)（回滚仅恢复应用镜像与 `compose.yaml`，不会自动回退数据库）。
+> **版本与文件说明**：
+> - **DiagSpan Central（[`v0.3.1`](https://github.com/yufeiyohi/diagspan/releases/tag/v0.3.1)）**：包含预构建 Linux `amd64` 镜像、本 Compose 配置包（`DiagSpan-Central-0.3.1-compose.tar.gz`，Release 中的 `SHA256SUMS.txt` 仅对应此压缩包）及离线升级包（`diagspan-update-0.3.1.run` 与 `diagspan-update-0.3.1.run.sha256`）。
+> - **Windows 桌面端（[`v0.2.0`](https://github.com/yufeiyohi/diagspan/releases/tag/v0.2.0)）**：Windows 客户端（`DiagSpan.Client.exe`，协议 v4 mTLS，可连接 Central `v0.3.1`）与不依赖 Central 的独立 Windows 服务端（`DiagSpan.Server.exe`）固定发布于 `v0.2.0`；下载 Windows EXE 请使用固定 `v0.2.0` 链接，切勿使用 `/releases/latest/download`。
+> - **从 `v0.3.0` 离线升级与回滚**：`diagspan-update-0.3.1.run` 仅适用于 Linux `amd64` 下**外置 MySQL + 单 `central` 服务 + 既有独立反向代理**部署，运行前请通过独立可信渠道核对整包 SHA-256，详见 [deploy/central/update/README.zh-CN.md](https://github.com/yufeiyohi/diagspan/blob/v0.3.1/deploy/central/update/README.zh-CN.md)（回滚仅恢复应用镜像与 `compose.yaml`，不会自动回退数据库）。
 
 ---
 

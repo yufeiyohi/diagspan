@@ -1,14 +1,22 @@
 # DiagSpan · 诊桥
 
-[简体中文](README.zh-CN.md) · [Releases](https://github.com/yufeiyohi/diagspan/releases) · [Builds](https://github.com/yufeiyohi/diagspan/actions/workflows/build-release.yml) · [Central Linux v0.3.1 Quickstart (中文)](deploy/central/hub/README.zh-CN.md) · [Central Offline Upgrade Guide (中文)](deploy/central/update/README.zh-CN.md)
+[简体中文](README.zh-CN.md) · [Releases](https://github.com/yufeiyohi/diagspan/releases) · [Central Release Workflow](https://github.com/yufeiyohi/diagspan/actions/workflows/central-release.yml) · [Windows Builds](https://github.com/yufeiyohi/diagspan/actions/workflows/build-release.yml) · [Central Linux v0.3.1 Quickstart (Chinese)](deploy/central/hub/README.zh-CN.md) · [Central Offline Upgrade Guide (Chinese)](deploy/central/update/README.zh-CN.md)
 
-> **Release channels (`v0.3.1` Linux Central vs. `v0.2.0` Windows desktop):**
-> - **DiagSpan Central (`v0.3.1`, Linux container image):** Docker Hub `yufeiyohi/diagspan-central:0.3.1` and Compose bundle `DiagSpan-Central-0.3.1-compose.tar.gz` (GitHub Release [`v0.3.1`](https://github.com/yufeiyohi/diagspan/releases/tag/v0.3.1), external MySQL 8.4). See [deploy/central/hub/README.zh-CN.md](deploy/central/hub/README.zh-CN.md); for single-service external MySQL offline upgrades and rollback from `0.3.0`, see [deploy/central/update/README.zh-CN.md](deploy/central/update/README.zh-CN.md).
-> - **Windows desktop apps (`v0.2.0`, unchanged, Latest):** `DiagSpan.Server.exe` and `DiagSpan.Client.exe` remain at [`v0.2.0`](https://github.com/yufeiyohi/diagspan/releases/tag/v0.2.0) (Protocol v4, **Latest**); `v0.2.0` `DiagSpan.Client.exe` connects to Central `v0.3.1` over Protocol v4 mTLS.
+DiagSpan provides **consent-based, read-only diagnostics** across two product lines: **DiagSpan Central** (Linux server offering web management and MCP for teams) and **DiagSpan Windows Desktop** (the Windows endpoint client plus an alternative standalone Windows server for direct support without Central). Users initiate connections and can cancel or disconnect at any time; neither product line requires an external AI service.
 
-DiagSpan is a pair of Windows desktop apps for **consent-based, read-only diagnostics**. A support operator can view a basic system overview from multiple approved devices. A user initiates the connection and can cancel or disconnect at any time. Neither app needs an external AI service.
+**Use only in authorized environments.** DiagSpan does not offer remote desktop access, shell commands, file transfer or repairs. CI-built Windows executables are unsigned and do not replace interactive Windows 11 testing.
 
-**Use only in authorized environments.** CI builds are unsigned and do not replace interactive Windows 11 testing. DiagSpan does not offer remote desktop access, shell commands, file transfer or repairs.
+## Downloads (version-pinned)
+
+GitHub's `Latest` release points to Linux Central ([`v0.3.1`](https://github.com/yufeiyohi/diagspan/releases/tag/v0.3.1)). Windows desktop executables stay on [`v0.2.0`](https://github.com/yufeiyohi/diagspan/releases/tag/v0.2.0) — do **not** use `/releases/latest/download` for Windows EXEs.
+
+| Product | Release | Direct Downloads | Notes & Guides |
+| --- | --- | --- | --- |
+| **DiagSpan Central**<br>Web management & MCP for teams (Linux `amd64`, external MySQL 8.4) | [`v0.3.1`](https://github.com/yufeiyohi/diagspan/releases/tag/v0.3.1)<br>(`Latest`) | **New deployment (Compose only, no image):**<br>[`DiagSpan-Central-0.3.1-compose.tar.gz`](https://github.com/yufeiyohi/diagspan/releases/download/v0.3.1/DiagSpan-Central-0.3.1-compose.tar.gz) · [`SHA256SUMS.txt`](https://github.com/yufeiyohi/diagspan/releases/download/v0.3.1/SHA256SUMS.txt)<br>**Offline upgrade (from `v0.3.0` only):**<br>[`diagspan-update-0.3.1.run`](https://github.com/yufeiyohi/diagspan/releases/download/v0.3.1/diagspan-update-0.3.1.run) · [`diagspan-update-0.3.1.run.sha256`](https://github.com/yufeiyohi/diagspan/releases/download/v0.3.1/diagspan-update-0.3.1.run.sha256) | Pulls `yufeiyohi/diagspan-central:0.3.1` and accepts Windows `v0.2.0` `DiagSpan.Client.exe` (Protocol v4 mTLS). `SHA256SUMS.txt` covers the Compose archive only. See [Quickstart (Chinese)](deploy/central/hub/README.zh-CN.md) and [Offline Upgrade Guide (Chinese)](deploy/central/update/README.zh-CN.md). |
+| **DiagSpan Windows Desktop**<br>Endpoint client + standalone Windows option (x64) | [`v0.2.0`](https://github.com/yufeiyohi/diagspan/releases/tag/v0.2.0) | [`DiagSpan.Client.exe`](https://github.com/yufeiyohi/diagspan/releases/download/v0.2.0/DiagSpan.Client.exe)<br>[`DiagSpan.Server.exe`](https://github.com/yufeiyohi/diagspan/releases/download/v0.2.0/DiagSpan.Server.exe)<br>[`SHA256SUMS.txt`](https://github.com/yufeiyohi/diagspan/releases/download/v0.2.0/SHA256SUMS.txt) | `DiagSpan.Client.exe` connects to Central `v0.3.1` or standalone `DiagSpan.Server.exe` (direct Windows support without Central). See the Windows guide below. |
+
+- **Offline upgrade restrictions (`diagspan-update-0.3.1.run`):** **only** for upgrading or rolling back from `v0.3.0` on Linux `amd64` with external MySQL, a single `central` service, and an existing independent reverse proxy. Verify the full-package SHA-256 checksum via an independently trusted channel before running.
+- **Windows desktop guide (`v0.2.0`):** Sections below (`Screenshots` through `Read an authorized snapshot with AI (v0.2.0)`) cover `DiagSpan.Client.exe` and standalone `DiagSpan.Server.exe`. For Linux Central, use [deploy/central/hub/README.zh-CN.md](deploy/central/hub/README.zh-CN.md) and [deploy/central/update/README.zh-CN.md](deploy/central/update/README.zh-CN.md).
 
 ## Screenshots
 
@@ -24,7 +32,7 @@ Windows 11, v0.1.2 (Simplified Chinese). Addresses and device identifiers are ex
 
 ## Safe first-time pairing
 
-Download both self-contained Windows x64 executables from the same release. No separate .NET installation is needed. Compare `Get-FileHash .\DiagSpan.Client.exe -Algorithm SHA256` and the equivalent server hash to `SHA256SUMS.txt`. Checksums verify file integrity, not publisher identity.
+Download both self-contained Windows x64 executables from the pinned [v0.2.0](https://github.com/yufeiyohi/diagspan/releases/tag/v0.2.0) release above (do not use `/releases/latest/download`, which points to Linux Central). No separate .NET installation is needed. Compare `Get-FileHash .\DiagSpan.Client.exe -Algorithm SHA256` and the equivalent server hash to the Windows `v0.2.0` `SHA256SUMS.txt`. Checksums verify file integrity, not publisher identity.
 
 Starting in `v0.1.2`, DiagSpan uses **mutual TLS (mTLS)** with automatic per-installation self-signed identities stored in Windows Current User non-exportable CNG keys (never written as raw keys to disk and never added to the Windows trust store). One-time pairing codes are removed.
 
@@ -106,11 +114,11 @@ dotnet build DiagSpan.slnx -c Release
 dotnet test tests/DiagSpan.Core.Tests/DiagSpan.Core.Tests.csproj -c Release
 ```
 
-The core tests use loopback networking, ephemeral self-signed test identities, temporary SQLite stores and synthetic data. You can run them without the desktop apps. For packaging, see the [workflow](.github/workflows/build-release.yml).
+The core tests use loopback networking, ephemeral self-signed test identities, temporary SQLite stores and synthetic data. You can run them without the desktop apps. For Windows packaging, see [`.github/workflows/build-release.yml`](.github/workflows/build-release.yml); for Central releases and maintainer procedures, see [`.github/workflows/central-release.yml`](.github/workflows/central-release.yml) and [deploy/central/release/README.zh-CN.md](deploy/central/release/README.zh-CN.md).
 
-- Pushes to `main` and manual runs scan, build, test and produce the temporary `DiagSpan-win-x64` and `DiagSpan-dotnet-info` artifacts. They do **not** publish a release.
-- For the Windows release workflow (`.github/workflows/build-release.yml`, excluding `v0.3.*`), a pushed `vMAJOR.MINOR.PATCH` or `vMAJOR.MINOR.PATCH-beta.N` (lowercase `-beta.`, positive integer `N` without leading zeros) tag must match `Directory.Build.props` (exact case). A successful run publishes the two executables and their SHA-256 manifest without replacing existing releases. Windows `v0.2.0` remains the stable release marked **Latest**; other `v0.*` Windows tags and all `-beta.N` builds remain prereleases.
-- For Central (`v0.3.*`, `.github/workflows/central-release.yml`), CI initially creates a GitHub prerelease without changing **Latest**; `v0.3.1` is explicitly promoted to a regular release after CI completes, while Windows `v0.2.0` remains **Latest**. See [GitHub Releases](https://github.com/yufeiyohi/diagspan/releases) for the final status of each version.
+- **Central release workflow (`.github/workflows/central-release.yml`, `v0.3.*`):** Triggered only on pushes to `main`, `feature/central-030`, and `v0.3.*` tags (no manual trigger). Branch pushes build and validate only without publishing a release. New, explicitly approved matching numeric `v0.3.x` tags that succeed in CI are published without overwriting existing releases and automatically become the regular GitHub `Latest` release once the four uploaded assets are verified (not manually promoted) per [deploy/central/release/README.zh-CN.md](deploy/central/release/README.zh-CN.md), while Windows `v0.2.0` remains independently available.
+- **Windows release workflow (`.github/workflows/build-release.yml`, excluding `v0.3.*`):** Pushes to `main` and manual runs scan, build, test and produce temporary `DiagSpan-win-x64` and `DiagSpan-dotnet-info` artifacts only—they do **not** publish a release. A pushed `vMAJOR.MINOR.PATCH` or `vMAJOR.MINOR.PATCH-beta.N` (lowercase `-beta.`, positive integer `N` without leading zeros) tag must match `Directory.Build.props` (exact case). A successful run publishes the two executables and their SHA-256 manifest without replacing existing releases. Windows `v0.2.0` remains independently available as a pinned stable release; other `v0.*` Windows tags and all `-beta.N` builds remain prereleases.
+- See [GitHub Releases](https://github.com/yufeiyohi/diagspan/releases) for the final status of each version.
 
 ## License
 
